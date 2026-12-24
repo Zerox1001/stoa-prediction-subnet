@@ -1,0 +1,24 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+.venv/
+venv/
+
+# Secrets & wallets
+.env
+*.env
+wallets/
+*.wallet
+coldkey*
+hotkey*
+
+# Validator runtime state
+validator_state.json
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
