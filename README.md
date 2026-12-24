@@ -2,6 +2,8 @@
 
 A Bittensor subnet where miners compete to submit **calibrated probabilities** (`prob_up ∈ [0.0, 1.0]`) for short-term asset price movements (`BTCUSDT`, `ETHUSDT`, `SOLUSDT`), scored with a **strictly proper Brier skill score** against a **multi-feed median oracle**.
 
+Status: the scoring mechanism works with tests and a simulation. The networking layer uses the pre-v11 Bittensor API and still needs porting to Bittensor 11. Not yet tested on testnet.
+
 ## Architecture
 ```mermaid
 flowchart LR
