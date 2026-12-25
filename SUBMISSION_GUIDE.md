@@ -51,13 +51,13 @@ Source: https://www.hackquest.io/hackathons/2026-Bittensor-Global-Hackathon
 - **Demo Video:** `<PASTE_YOUR_VIDEO_URL>`
 
 ### Short Description
-A Bittensor subnet where miners submit calibrated probability forecasts (`prob_up ∈ [0, 1]`) across `BTCUSDT`, `ETHUSDT`, and `SOLUSDT`, scored using a **strictly proper Brier skill score** against a **multi-feed median oracle** (Binance, Coinbase, Kraken). Uninformative `0.5` campers score `0.0`, flat-price ties are skipped, and miner state is keyed by hotkey and persisted to disk.
+A Bittensor v11 (`bittensor==11.3.17`) subnet where miners submit calibrated hourly **volatility-regime probabilities** (`prob_high_vol ∈ [0, 1]`) for `BTCUSDT`, `ETHUSDT`, and `SOLUSDT` — predicting whether the next full UTC hour's absolute log return will exceed the median of the past 168 hours. Scored with an **unclipped per-round Brier skill score**, slow EMA (`0.002`), and data-backed weight margin (`0.006`).
 
 ### Technical & Incentive Highlights
-- **Strictly Proper Scoring:** Unclipped per-round `score = 1.0 - ((prob_up - y)^2) / 0.25` (range `[-3.0, 1.0]`), clipped to `max(0.0, ema)` **only when setting weights**—eliminates both `always-1`/`always-0` gaming and `0.5` emission farming.
-- **Multi-Feed Median Oracle:** Queries Binance, Coinbase, and Kraken and locks `sources_used` per round so resolution never mixes mismatched feeds.
-- **Anti-Leak & Dropout-Safe State:** Pending rounds, `last_round_ts`, and EMA rolling scores (`EMA_ALPHA = 0.01`) are keyed by **hotkey**, persisted in `validator_state.json`, and missing answers score `0.0`.
-- **Verification:** Shared `template/scoring.py` imported by `validator.py`, `miner.py`, adversarial `simulate_local.py`, and `tests/test_scoring.py`.
+- **Strictly Proper Scoring & Margin:** Unclipped per-round `score = 1.0 - ((prob_high_vol - y)^2) / 0.25` (range `[-3.0, 1.0]`), with `max(0.0, ema - 0.006)` applied **only at weight-setting** (validated on 6.3 months / 8,718 OOS hourly rounds: 99.5% weight vs. 20 `{0.45, 0.55}` random miners, 82.5% with calibrated cheap baselines, 0.0% zero-weight windows at 2,000 rounds).
+- **Same-Exchange Multi-Feed Oracle:** Fetches closed 1h candles from Binance, Coinbase, and Kraken and includes only exchanges covering the entire 169-hour window so both closes of every return come from the same exchanges.
+- **Bittensor v11 Native & Anti-Leak State:** FastAPI miner + `httpx` validator + `bt.http_auth` per-miner signed requests (`receiver_ss58`) + `bt.ServeAxon`. Pending rounds, `last_round_hour`, and `rolling_score` are keyed by hotkey, persisted in `validator_state.json`, and missing answers score `0.0`.
+- **Verification & Honest Limitations:** Shared `template/scoring.py` imported by validator, miner, `simulate_local.py`, and `tests/test_scoring.py`. Documents warm-up variance at 500 rounds (`20.5%` zero-weight) and ~17% cheap-baseline share at 2,000 rounds.
 
 ### Go-to-Market
 1. **Testnet Proof:** Validate live NetUID scoring across BTC/ETH/SOL with multiple miner strategies.

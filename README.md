@@ -1,50 +1,51 @@
-# Calibrated Prediction Scoring Subnet (Bittensor Track 1)
+# Hourly Volatility-Regime Prediction Subnet (Bittensor v11 — Track 1)
 
-A Bittensor subnet where miners compete to submit **calibrated probabilities** (`prob_up ∈ [0.0, 1.0]`) for short-term asset price movements (`BTCUSDT`, `ETHUSDT`, `SOLUSDT`), scored with a **strictly proper Brier skill score** against a **multi-feed median oracle**.
-
-Status: the scoring mechanism works with tests and a simulation. The networking layer uses the pre-v11 Bittensor API and still needs porting to Bittensor 11. Not yet tested on testnet.
+A Bittensor v11 (`bittensor==11.3.17`) subnet where miners compete to submit **calibrated probabilities** (`prob_high_vol ∈ [0.0, 1.0]`) predicting whether an asset's **next full UTC hour absolute log return** (`BTCUSDT`, `ETHUSDT`, `SOLUSDT`) will exceed the **median of the previous 168 hourly absolute log returns** (past 7 days).
 
 ## Architecture
 ```mermaid
 flowchart LR
-    V["Validator"] -->|"PredictionSynapse (asset, ref_ts, resolve_at)"| M["Miners"]
-    M -->|"prob_up in [0, 1]"| V
-    V -->|"Fetch once per round"| O["Multi-Feed Median Oracle (Binance / Coinbase / Kraken)"]
-    O -->|"True price (ties skipped)"| V
-    V -->|"Brier skill score + EMA (hotkey-keyed, persisted)"| W["Normalized On-Chain Weights"]
+    V["Validator (httpx + bt.http_auth.sign)"] -->|"PredictionRequest (before hour_start_ts)"| M["Miners (FastAPI + bt.http_auth.verify)"]
+    M -->|"prob_high_vol in [0, 1]"| V
+    V -->|"Closed 1h candles from same exchanges"| O["Multi-Exchange Oracle (Binance / Coinbase / Kraken)"]
+    O -->|"Median |log return| vs 168h median"| V
+    V -->|"Unclipped Brier skill + EMA (0.002) + margin (0.006)"| W["Normalized On-Chain Weights (bt.set_weights)"]
 ```
 
 ## Incentive Mechanism
-- **Task:** Given `asset`, `reference_ts`, and `resolve_at`, miners return `prob_up` (probability that the asset price at `resolve_at` exceeds `reference_ts`).
-- **Scoring:** Unclipped per-round Brier skill score vs. a naive 50/50 coin-flip baseline (`Brier = 0.25`):
+- **Target (Strictly Causal):** Round is issued **before** `hour_start_ts` begins (one round per asset per UTC hour). Label = `1` if `|log(close[h+1] / close[h])| > median(past 168 hourly |log returns|)`, `0` if below, skipped on exact tie.
+- **Same-Exchange Close Consistency:** Only exchanges providing the full consecutive closed hourly series (both closes of every return) participate in the median, preventing USDT/USD quote mismatch.
+- **Strictly Proper Scoring:** Unclipped per-round Brier skill score vs. a 50/50 baseline (`Brier = 0.25`):
   ```
-  brier = (prob_up - y)^2
-  score = 1.0 - brier / 0.25   # range [-3.0, 1.0]; clip max(0.0, ema) ONLY at weight-setting
+  brier = (prob_high_vol - y)^2
+  score = 1.0 - brier / 0.25          # range [-3.0, 1.0]
+  weight_i = max(0.0, ema_i - 0.006)  # margin applied ONLY at weight-setting
   ```
-  - Always outputting `0.5` yields **`0.0`** (blocks zero-effort emission farming).
-  - Always outputting `0.0` or `1.0` without skill is penalized (`-3.0` when wrong) and receives `0.0` weight.
-  - Honest, calibrated probabilities strictly maximize expected score.
-- **Anti-Gaming & Reliability:**
-  - **Multi-feed median pricing** (Binance + Coinbase + Kraken) tracking `sources_used` per round so resolution uses the exact same feeds.
-  - **Exact flat-price ties are skipped** so `"up"` gets no free edge.
-  - **Long EMA window (`EMA_ALPHA = 0.01`)** + **missing answers scored `0.0`** so dropouts decay instead of freezing old scores.
-  - **Per-asset round pacing (`ROUND_INTERVAL_SECONDS = 300`)** prevents overlapping rounds on the same move.
-  - **Hotkey-keyed state** (both `pending` and `rolling_score`) persisted to `validator_state.json`.
-  - **Known limitation:** at small forecasting edges, no-skill miners can capture most of the weight through luck.
-  - **Status:** not yet tested on testnet.
+- **Long EMA Window (`EMA_ALPHA = 0.002`) & Margin (`WEIGHT_MARGIN = 0.006`):**
+  - Always outputting `0.5` scores `0.0` (zero weight).
+  - Always outputting `0.0` or `1.0` without skill gets `-3.0` on misses (negative EMA → zero weight).
+  - Missing/invalid answers score `0.0` so dropouts decay instead of freezing old scores.
+  - Per-miner signed requests (`receiver_ss58`) prevent cross-miner replay.
+- **Out-of-Sample Backtest (6.3 months real hourly BTC/ETH/SOL, 8,718 OOS rounds):**
+  - Causal 4-feature logistic regression (`+0.0301` mean Brier skill) vs. 20 `{0.45, 0.55}` random miners + 3 calibrated cheap baselines (`last_hour`, `same_hr_yest`, `hour_of_day`):
+  - At `EMA_ALPHA = 0.002`, `WEIGHT_MARGIN = 0.006`, 2,000 rounds: skilled model captures **99.5%** weight (without cheap baselines) / **82.5%** (with cheap baselines), random miners drop to **0.4–0.5%**, and skilled zero-weight windows drop to **0.0%**.
+
+## Known Limitations
+- **Warm-up variance:** Over shorter windows (e.g., 500 rounds), `WEIGHT_MARGIN = 0.006` increases zero-weight windows (`20.5%` in backtest) until the slow EMA (`0.002`) warms up.
+- **Cheap-baseline share:** Simple calibrated baselines (`last_hour`, `hour_of_day`) have small positive skill (`+0.005` to `+0.008`) and still capture ~17% combined weight at 2,000 rounds.
+- **Status:** Not yet tested on Bittensor testnet (verified locally with unit tests, 6.3-month backtest, and 2-miner signed HTTP E2E test).
 
 ## Files
-- `template/protocol.py` — `PredictionSynapse` schema (`prob_up`)
-- `neurons/validator.py` — Multi-asset, multi-feed median validator with Brier skill scoring & state persistence
-- `neurons/miner.py` — Baseline momentum miner mapping 15m return to calibrated `prob_up`
-- `simulate_local.py` — Standalone verification harness (no Bittensor required)
-- `tests/test_scoring.py` — Unit tests for scoring, validation, and bounds
-- `PITCH.md` — Hackathon pitch summary & go-to-market
-- `SETUP_COMMANDS.md` — Testnet deployment & registration commands
-- `SUBMISSION_GUIDE.md` — Full hackathon rules, rubric, demo script, and submission text
+- `template/scoring.py` — Shared volatility labeling, Brier skill score, causal logistic regression, and margin weight calculation
+- `template/protocol.py` — Pydantic `PredictionRequest` / `PredictionResponse`
+- `neurons/validator.py` — Bittensor v11 `httpx` validator with `bt.http_auth.sign`, hourly pacing, multi-exchange closed-candle oracle, and state persistence
+- `neurons/miner.py` — Bittensor v11 FastAPI miner using causal logistic regression, `bt.http_auth.verify`, and `bt.ServeAxon`
+- `simulate_local.py` — Standalone 2,000-round adversarial harness
+- `tests/test_scoring.py` — Unit tests importing real code from `template.scoring` and `neurons.validator`
+- `PITCH.md`, `SETUP_COMMANDS.md`, `SUBMISSION_GUIDE.md`
 
 ## Quick Local Check
 ```bash
+python -m pytest
 python simulate_local.py
-pytest
 ```

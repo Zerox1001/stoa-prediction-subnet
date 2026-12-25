@@ -1,50 +1,82 @@
 """
-miner.py — Calibrated Prediction Scoring Subnet (Bittensor v11)
+miner.py — Hourly Volatility-Regime Prediction Subnet (Bittensor v11)
 
-FastAPI HTTP miner returning calibrated `prob_up` in [0.0, 1.0].
+FastAPI HTTP miner returning calibrated `prob_high_vol` in [0.0, 1.0] using a
+strictly causal logistic regression model fit on historical hourly closes.
 Incoming POST /predict requests are authenticated with `bt.http_auth.verify`.
 """
 
 import argparse
 import logging
 import os
+import time
 import requests
 import uvicorn
 import bittensor as bt
 from fastapi import FastAPI, HTTPException, Request
 
 from template.protocol import PredictionRequest, PredictionResponse
-from template.scoring import momentum_to_prob
+from template.scoring import (
+    VOL_LOOKBACK_HOURS,
+    compute_abs_log_returns,
+    fit_vol_logreg,
+    predict_vol_prob,
+)
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("miner")
 
-app = FastAPI(title="Calibrated Prediction Miner (Bittensor v11)")
+app = FastAPI(title="Volatility-Regime Prediction Miner (Bittensor v11)")
 nonce_store = bt.http_auth.InMemoryNonceStore(retention=60.0)
+
+REFIT_INTERVAL_SECONDS = 24 * 3600
+TRAIN_BARS = 1000
 
 STATE = {
     "hotkey_ss58": None,
     "allow_unregistered": True,
     "allowed_hotkeys": set(),
+    "model_cache": {},  # asset -> {"weights": [...], "fitted_at": ts}
 }
 
 
-def fetch_recent_return(asset: str = "BTCUSDT", lookback_minutes: int = 15) -> float:
-    """Simple recent percentage return from Binance 1m klines."""
+def fetch_closed_hourly_closes(asset: str, before_ts: float, limit: int = TRAIN_BARS) -> list[float]:
+    """
+    Fetch closed 1h candles strictly prior to `before_ts` (no future data).
+    Each Binance kline has open_time=x[0] (ms) and close_time=x[6] (ms).
+    We keep only candles whose close_time < before_ts * 1000.
+    """
+    end_ms = int(before_ts * 1000) - 1
     r = requests.get(
         "https://api.binance.com/api/v3/klines",
-        params={"symbol": asset, "interval": "1m", "limit": lookback_minutes},
-        timeout=5,
+        params={"symbol": asset, "interval": "1h", "endTime": end_ms, "limit": limit},
+        timeout=10,
     )
     r.raise_for_status()
     klines = r.json()
-    if len(klines) < 2:
-        return 0.0
-    open_price = float(klines[0][1])
-    close_price = float(klines[-1][4])
-    if open_price <= 0:
-        return 0.0
-    return (close_price - open_price) / open_price
+    cutoff_ms = int(before_ts * 1000)
+    return [float(k[4]) for k in klines if int(k[6]) < cutoff_ms]
+
+
+def forecast_high_vol(asset: str, hour_start_ts: float) -> float:
+    """Strictly causal logistic-regression forecast for [hour_start_ts, hour_start_ts + 3600]."""
+    now = time.time()
+    # Never fetch candles at or after hour_start_ts
+    causal_cutoff = min(now, hour_start_ts)
+    cache = STATE["model_cache"].get(asset)
+
+    if cache is None or (now - cache["fitted_at"]) >= REFIT_INTERVAL_SECONDS:
+        closes = fetch_closed_hourly_closes(asset, before_ts=causal_cutoff, limit=TRAIN_BARS)
+        weights = fit_vol_logreg(closes, lookback=VOL_LOOKBACK_HOURS)
+        STATE["model_cache"][asset] = {"weights": weights, "fitted_at": now}
+    else:
+        closes = fetch_closed_hourly_closes(asset, before_ts=causal_cutoff, limit=VOL_LOOKBACK_HOURS + 5)
+        weights = cache["weights"]
+
+    rets = compute_abs_log_returns(closes)
+    if len(rets) < VOL_LOOKBACK_HOURS:
+        return 0.50
+    return predict_vol_prob(rets, weights, lookback=VOL_LOOKBACK_HOURS)
 
 
 @app.get("/health")
@@ -80,21 +112,20 @@ async def predict(request: Request):
         raise HTTPException(status_code=422, detail=f"Invalid request payload: {e}")
 
     try:
-        ret = fetch_recent_return(req.asset, lookback_minutes=15)
-        prob_up = momentum_to_prob(ret)
+        prob_high_vol = forecast_high_vol(req.asset, req.hour_start_ts)
     except Exception as e:
         log.warning("fallback to 0.50 due to error: %s", e)
-        prob_up = 0.50
+        prob_high_vol = 0.50
 
-    prob_up = round(prob_up, 4)
+    prob_high_vol = round(prob_high_vol, 4)
     log.info(
-        "caller=%s asset=%s req=%s prob_up=%.4f",
+        "caller=%s asset=%s req=%s prob_high_vol=%.4f",
         caller.hotkey_ss58[:8],
         req.asset,
         req.request_id[:8],
-        prob_up,
+        prob_high_vol,
     )
-    return PredictionResponse(request_id=req.request_id, prob_up=prob_up)
+    return PredictionResponse(request_id=req.request_id, prob_high_vol=prob_high_vol)
 
 
 def main():

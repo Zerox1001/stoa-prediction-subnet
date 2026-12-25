@@ -1,16 +1,20 @@
 """
-validator.py — Calibrated Prediction Scoring Subnet (Bittensor v11)
+validator.py — Hourly Volatility-Regime Prediction Subnet (Bittensor v11)
 
 HTTP validator using `httpx` and `bt.http_auth.sign`.
+Target: Label = 1 if the next full UTC hour's absolute log return is above
+the median of the previous 168 hourly absolute log returns, else 0.
+
 Key properties:
+  - One round per asset per UTC hour, issued BEFORE `hour_start_ts` begins.
+  - Both closes of every hourly return come from the same exchanges (per-exchange
+    hourly closes, median across exchanges that cover the full window).
   - Unclipped per-round Brier skill score (strictly proper in expectation).
-  - Clipping to [0, inf) happens ONLY on the long-run EMA when setting weights.
-  - Long EMA window (EMA_ALPHA = 0.01) separates skill from coin-flip variance.
-  - Missing/invalid responses score 0.0 so dropouts cannot freeze an old score.
-  - Per-asset round pacing prevents duplicate overlapping rounds on the same move.
-  - Source-feed lock: if resolution sources differ from start sources, keep pending.
+  - Long EMA window (EMA_ALPHA = 0.002) and data-backed margin (WEIGHT_MARGIN = 0.006)
+    applied ONLY when converting long-run EMA scores to weights.
+  - Missing/invalid responses score 0.0 so dropouts fade instead of freezing.
   - Rounds >60s past resolve_at are deleted without scoring.
-  - Both `pending` rounds and `rolling_score` are persisted to disk.
+  - Pending rounds, rolling_score, and last_round_hour are persisted to disk.
 """
 
 import argparse
@@ -22,79 +26,122 @@ import statistics
 import time
 import uuid
 import httpx
-import numpy as np
 import requests
 import bittensor as bt
 
 from template.protocol import PredictionRequest
-from template.scoring import brier_skill_score, sanitize_prob
+from template.scoring import (
+    EMA_ALPHA,
+    VOL_LOOKBACK_HOURS,
+    WEIGHT_MARGIN,
+    brier_skill_score,
+    compute_abs_log_returns,
+    compute_weights,
+    sanitize_prob,
+    volatility_label,
+)
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("validator")
 
 ASSETS = ("BTCUSDT", "ETHUSDT", "SOLUSDT")
-EMA_ALPHA = 0.01              # ~100-200 round effective window
-RESOLVE_IN_SECONDS = 300      # 5 min for testing; raise for mainnet (e.g. 3600)
-ROUND_INTERVAL_SECONDS = 300  # minimum gap between new rounds for the same asset
+HOUR_SECONDS = 3600
 REQUEST_TIMEOUT = 10.0
+EXPIRE_AFTER_SECONDS = 60
 STATE_FILE = "validator_state.json"
 
 
-def _fetch_binance(asset: str) -> float:
+def _fetch_binance_hourly(asset: str, resolve_at: int, bars: int) -> dict[int, float]:
+    """Return {open_ts_sec: close_price} for closed 1h Binance candles up to resolve_at."""
+    end_ms = resolve_at * 1000 - 1
     r = requests.get(
-        "https://api.binance.com/api/v3/ticker/price",
-        params={"symbol": asset},
-        timeout=5,
+        "https://api.binance.com/api/v3/klines",
+        params={"symbol": asset, "interval": "1h", "endTime": end_ms, "limit": bars},
+        timeout=10,
     )
     r.raise_for_status()
-    return float(r.json()["price"])
+    return {int(k[0]) // 1000: float(k[4]) for k in r.json()}
 
 
-def _fetch_coinbase(asset: str) -> float:
+def _fetch_coinbase_hourly(asset: str, resolve_at: int, bars: int) -> dict[int, float]:
+    """Return {open_ts_sec: close_price} for closed 1h Coinbase candles up to resolve_at."""
     base = asset.replace("USDT", "").replace("USD", "")
+    start = resolve_at - bars * HOUR_SECONDS
     r = requests.get(
-        f"https://api.coinbase.com/v2/prices/{base}-USD/spot",
-        timeout=5,
+        f"https://api.exchange.coinbase.com/products/{base}-USD/candles",
+        params={"granularity": HOUR_SECONDS, "start": start, "end": resolve_at - 1},
+        timeout=10,
     )
     r.raise_for_status()
-    return float(r.json()["data"]["amount"])
+    # Coinbase candle format: [time, low, high, open, close, volume]
+    return {int(c[0]): float(c[4]) for c in r.json()}
 
 
-def _fetch_kraken(asset: str) -> float:
+def _fetch_kraken_hourly(asset: str, resolve_at: int, bars: int) -> dict[int, float]:
+    """Return {open_ts_sec: close_price} for closed 1h Kraken candles up to resolve_at."""
     pair_map = {"BTCUSDT": "XBTUSD", "ETHUSDT": "ETHUSD", "SOLUSDT": "SOLUSD"}
     pair = pair_map.get(asset, asset.replace("USDT", "USD"))
+    since = resolve_at - (bars + 2) * HOUR_SECONDS
     r = requests.get(
-        "https://api.kraken.com/0/public/Ticker",
-        params={"pair": pair},
-        timeout=5,
+        "https://api.kraken.com/0/public/OHLC",
+        params={"pair": pair, "interval": 60, "since": since},
+        timeout=10,
     )
     r.raise_for_status()
-    data = r.json()["result"]
-    first_key = next(iter(data))
-    return float(data[first_key]["c"][0])
+    res = r.json()["result"]
+    first_key = next(k for k in res if k != "last")
+    # Kraken OHLC format: [time, open, high, low, close, vwap, volume, count]
+    return {int(c[0]): float(c[4]) for c in res[first_key]}
 
 
-def get_median_price(asset: str, require_feeds: tuple = ("binance", "coinbase", "kraken")):
-    """Returns (median_price, sources_used)."""
+def get_hourly_volatility_series(
+    asset: str,
+    hour_start_ts: int,
+    lookback: int = VOL_LOOKBACK_HOURS,
+    exchanges: tuple[str, ...] = ("binance", "coinbase", "kraken"),
+):
+    """
+    Fetch closed hourly closes for `[hour_start_ts - lookback*3600 .. hour_start_ts]`
+    from each exchange. Only exchanges that have ALL required hourly closes
+    (including both closes of the target hour) are included, guaranteeing both
+    closes of every return come from the same exchange set.
+
+    Returns (next_abs_return, past_168_abs_returns, sources_used).
+    """
     fetchers = {
-        "binance": _fetch_binance,
-        "coinbase": _fetch_coinbase,
-        "kraken": _fetch_kraken,
+        "binance": _fetch_binance_hourly,
+        "coinbase": _fetch_coinbase_hourly,
+        "kraken": _fetch_kraken_hourly,
     }
-    prices = []
-    used = []
-    for name in require_feeds:
+    resolve_at = hour_start_ts + HOUR_SECONDS
+    # Fetch lookback + 2 consecutive closes so we get `lookback` past returns + 1 target return
+    required_ts = [hour_start_ts - (lookback + 1 - i) * HOUR_SECONDS for i in range(lookback + 2)]
+    per_exchange_returns = []
+    sources_used = []
+    for name in exchanges:
         fn = fetchers.get(name)
         if fn is None:
             continue
         try:
-            prices.append(fn(asset))
-            used.append(name)
+            candle_map = fn(asset, resolve_at, lookback + 6)
+            if all(ts in candle_map for ts in required_ts):
+                closes = [candle_map[ts] for ts in required_ts]
+                rets = compute_abs_log_returns(closes)
+                if len(rets) == lookback + 1:
+                    per_exchange_returns.append(rets)
+                    sources_used.append(name)
         except Exception as e:
-            log.warning("[price] %s failed for %s: %s", name, asset, e)
-    if not prices:
-        raise RuntimeError(f"All price feeds failed for {asset}")
-    return statistics.median(prices), tuple(used)
+            log.warning("[oracle] %s failed for %s: %s", name, asset, e)
+
+    if not per_exchange_returns:
+        raise RuntimeError(f"No exchange had full {lookback + 2}h close series for {asset}")
+
+    # Median across the same participating exchanges at every hour index
+    median_rets = [
+        float(statistics.median(series[i] for series in per_exchange_returns))
+        for i in range(lookback + 1)
+    ]
+    return median_rets[-1], median_rets[:-1], tuple(sources_used)
 
 
 def neuron_url(neuron, fallback_url: str | None = None) -> str | None:
@@ -108,6 +155,11 @@ def neuron_url(neuron, fallback_url: str | None = None) -> str | None:
     return fallback_url
 
 
+def next_full_hour_ts(now: float) -> int:
+    """UTC timestamp of the next full hour strictly after `now`."""
+    return (int(now // HOUR_SECONDS) + 1) * HOUR_SECONDS
+
+
 class PredictionValidator:
 
     def __init__(self, wallet: bt.Wallet, netuid: int, network: str = "test", miner_url: str | None = None):
@@ -118,9 +170,8 @@ class PredictionValidator:
         self.subtensor = bt.Subtensor(network=network)
         self.pending = {}
         self.rolling_score = {}
-        self.last_round_ts = {}
+        self.last_round_hour = {}  # asset -> hour_start_ts already issued
         self.asset_idx = 0
-        self.last_weight_set_ts = 0.0
         self._load_state()
 
     def _load_state(self):
@@ -131,7 +182,7 @@ class PredictionValidator:
                 data = json.load(f)
             self.rolling_score = {k: float(v) for k, v in data.get("rolling_score", {}).items()}
             self.pending = data.get("pending", {})
-            self.last_round_ts = {k: float(v) for k, v in data.get("last_round_ts", {}).items()}
+            self.last_round_hour = {k: int(v) for k, v in data.get("last_round_hour", {}).items()}
         except Exception as e:
             log.warning("failed to load %s: %s", STATE_FILE, e)
 
@@ -142,7 +193,7 @@ class PredictionValidator:
                     {
                         "rolling_score": self.rolling_score,
                         "pending": self.pending,
-                        "last_round_ts": self.last_round_ts,
+                        "last_round_hour": self.last_round_hour,
                     },
                     f,
                     indent=2,
@@ -150,11 +201,12 @@ class PredictionValidator:
         except Exception as e:
             log.warning("failed to save %s: %s", STATE_FILE, e)
 
-    def _next_due_asset(self, now: float):
+    def _next_due_asset(self, target_hour: int):
+        """Return an asset that has not yet had a round issued for `target_hour`."""
         for _ in range(len(ASSETS)):
             asset = ASSETS[self.asset_idx % len(ASSETS)]
             self.asset_idx += 1
-            if now - self.last_round_ts.get(asset, 0.0) >= ROUND_INTERVAL_SECONDS:
+            if self.last_round_hour.get(asset, 0) < target_hour:
                 return asset
         return None
 
@@ -174,25 +226,18 @@ class PredictionValidator:
     async def forward(self):
         await asyncio.sleep(5)
         now = time.time()
-        asset = self._next_due_asset(now)
+        hour_start = next_full_hour_ts(now)
+        asset = self._next_due_asset(hour_start)
         if asset is None:
             await self._resolve_and_score()
             return
 
-        resolve_at = now + RESOLVE_IN_SECONDS
+        resolve_at = hour_start + HOUR_SECONDS
         request_id = str(uuid.uuid4())
-
-        try:
-            price_now, sources = await asyncio.to_thread(get_median_price, asset)
-        except Exception as e:
-            log.error("skipping round (%s); price fetch failed: %s", asset, e)
-            await self._resolve_and_score()
-            return
-
         req = PredictionRequest(
             asset=asset,
-            reference_ts=now,
-            resolve_at=resolve_at,
+            hour_start_ts=float(hour_start),
+            resolve_at=float(resolve_at),
             request_id=request_id,
         )
         body = req.model_dump_json().encode("utf-8")
@@ -211,22 +256,28 @@ class PredictionValidator:
                     if data.get("request_id") != request_id:
                         log.warning("miner %s returned mismatched request_id", n.hotkey[:8])
                         continue
-                    p = sanitize_prob(data.get("prob_up"))
+                    p = sanitize_prob(data.get("prob_high_vol"))
                     preds[n.hotkey] = p
                 except Exception as e:
                     log.debug("miner %s skipped: %s", n.hotkey[:8], e)
 
         self.pending[request_id] = {
             "asset": asset,
-            "ref_price": price_now,
-            "sources": list(sources),
+            "hour_start_ts": hour_start,
             "resolve_at": resolve_at,
             "preds": preds,
             "active_hks": active_hks,
         }
-        self.last_round_ts[asset] = now
+        self.last_round_hour[asset] = hour_start
         self._save_state()
-        log.info("issued round=%s asset=%s ref_price=%.2f preds=%d", request_id[:8], asset, price_now, len(preds))
+        log.info(
+            "issued round=%s asset=%s hour_start=%d resolve_at=%d preds=%d",
+            request_id[:8],
+            asset,
+            hour_start,
+            resolve_at,
+            len(preds),
+        )
 
         await self._resolve_and_score()
 
@@ -239,43 +290,40 @@ class PredictionValidator:
         any_scored = False
         for rid in due_rounds:
             data = self.pending[rid]
-            if now - data["resolve_at"] > 60:
-                log.warning("round=%s expired (>60s past resolve_at); deleted", rid[:8])
+            if now - data["resolve_at"] > EXPIRE_AFTER_SECONDS:
+                log.warning("round=%s expired (>%ds past resolve_at); deleted", rid[:8], EXPIRE_AFTER_SECONDS)
                 del self.pending[rid]
                 continue
 
             asset = data["asset"]
-            sources = tuple(data.get("sources", ("binance", "coinbase", "kraken")))
+            hour_start = int(data["hour_start_ts"])
             try:
-                true_price, used_sources = await asyncio.to_thread(get_median_price, asset, sources)
+                next_ret, past_168, sources = await asyncio.to_thread(
+                    get_hourly_volatility_series, asset, hour_start
+                )
             except Exception as e:
                 log.warning("deferring resolution for %s: %s", asset, e)
                 continue
 
-            if tuple(used_sources) != sources:
-                log.warning("round=%s source mismatch (%s != %s); keeping pending", rid[:8], used_sources, sources)
-                continue
-
-            ref_price = data["ref_price"]
             del self.pending[rid]
-
-            if true_price == ref_price:
-                log.info("round=%s %s tied at %s; skipped", rid[:8], asset, true_price)
+            is_high_vol = volatility_label(next_ret, past_168)
+            if is_high_vol is None:
+                log.info("round=%s %s exact tie at median; skipped", rid[:8], asset)
                 continue
 
-            went_up = true_price > ref_price
             preds = data["preds"]
             for hotkey in data.get("active_hks", list(preds.keys())):
-                score = brier_skill_score(preds[hotkey], went_up) if hotkey in preds else 0.0
+                score = brier_skill_score(preds[hotkey], is_high_vol) if hotkey in preds else 0.0
                 prev = self.rolling_score.get(hotkey, 0.0)
                 self.rolling_score[hotkey] = EMA_ALPHA * score + (1.0 - EMA_ALPHA) * prev
                 any_scored = True
                 log.info(
-                    "resolved round=%s %s hk=%s went_up=%s score=%.3f ema=%.4f",
+                    "resolved round=%s %s sources=%s hk=%s high_vol=%s score=%.3f ema=%.5f",
                     rid[:8],
                     asset,
+                    sources,
                     hotkey[:8],
-                    went_up,
+                    is_high_vol,
                     score,
                     self.rolling_score[hotkey],
                 )
@@ -290,13 +338,9 @@ class PredictionValidator:
         self._save_state()
 
         uids = [n.uid for n in mg.neurons]
-        raw_weights = np.array(
-            [max(0.0, self.rolling_score.get(n.hotkey, 0.0)) for n in mg.neurons],
-            dtype=np.float32,
-        )
-        total = float(raw_weights.sum())
-        if total > 0:
-            norm = (raw_weights / total).tolist()
+        hotkeys = [n.hotkey for n in mg.neurons]
+        norm = compute_weights(self.rolling_score, hotkeys, margin=WEIGHT_MARGIN)
+        if sum(norm) > 0:
             res = bt.set_weights(
                 netuid=self.netuid,
                 weights=norm,
@@ -307,7 +351,14 @@ class PredictionValidator:
             log.info("set_weights result: %s", res)
 
     async def run(self):
-        log.info("Starting validator netuid=%d network=%s hk=%s", self.netuid, self.network, self.wallet.hotkey.ss58_address)
+        log.info(
+            "Starting validator netuid=%d network=%s hk=%s (EMA_ALPHA=%.3f, WEIGHT_MARGIN=%.3f)",
+            self.netuid,
+            self.network,
+            self.wallet.hotkey.ss58_address,
+            EMA_ALPHA,
+            WEIGHT_MARGIN,
+        )
         while True:
             try:
                 await self.forward()
