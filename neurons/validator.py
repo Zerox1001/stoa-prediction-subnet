@@ -97,6 +97,17 @@ def get_median_price(asset: str, require_feeds: tuple = ("binance", "coinbase", 
     return statistics.median(prices), tuple(used)
 
 
+def neuron_url(neuron, fallback_url: str | None = None) -> str | None:
+    """Build http://ip:port from a metagraph neuron's on-chain axon info."""
+    axon = getattr(neuron, "axon", None)
+    if axon is not None:
+        ip = getattr(axon, "ip", None)
+        port = getattr(axon, "port", 0)
+        if ip and ip != "0.0.0.0" and port and int(port) > 0:
+            return f"http://{ip}:{int(port)}"
+    return fallback_url
+
+
 class PredictionValidator:
 
     def __init__(self, wallet: bt.Wallet, netuid: int, network: str = "test", miner_url: str | None = None):
@@ -192,11 +203,14 @@ class PredictionValidator:
 
         async with httpx.AsyncClient() as client:
             for n in mg.neurons:
-                url = self.miner_url
+                url = neuron_url(n, self.miner_url)
                 if not url:
                     continue
                 try:
                     data = await self._query_miner(client, url, n.hotkey, body)
+                    if data.get("request_id") != request_id:
+                        log.warning("miner %s returned mismatched request_id", n.hotkey[:8])
+                        continue
                     p = sanitize_prob(data.get("prob_up"))
                     preds[n.hotkey] = p
                 except Exception as e:

@@ -106,6 +106,9 @@ def main():
     parser.add_argument("--network", default="test")
     parser.add_argument("--host", default="0.0.0.0")
     parser.add_argument("--port", type=int, default=8091)
+    parser.add_argument("--external-ip", default=None, help="Public IP to publish via ServeAxon")
+    parser.add_argument("--serve-axon", action="store_true", help="Publish ip:port on-chain with bt.ServeAxon")
+    parser.add_argument("--trusted-validator", action="append", default=[], help="Trusted validator hotkey SS58 (sr25519)")
     parser.add_argument("--strict-metagraph", action="store_true")
     args = parser.parse_args()
 
@@ -113,12 +116,23 @@ def main():
     STATE["hotkey_ss58"] = wallet.hotkey.ss58_address
     STATE["allow_unregistered"] = not args.strict_metagraph
 
-    if args.strict_metagraph and args.netuid is not None:
+    trusted = {hk: bt.CRYPTO_SR25519 for hk in args.trusted_validator}
+    if args.netuid is not None:
         sub = bt.Subtensor(network=args.network)
         mg = sub.metagraph(args.netuid)
         STATE["allowed_hotkeys"] = {n.hotkey for n in mg.neurons}
+        for hk in STATE["allowed_hotkeys"]:
+            trusted.setdefault(hk, bt.CRYPTO_SR25519)
+        if args.serve_axon and args.external_ip:
+            res = sub.submit(
+                bt.ServeAxon(netuid=args.netuid, ip=args.external_ip, port=args.port, protocol=4, version=1),
+                wallet=wallet,
+            )
+            log.info("ServeAxon published %s:%d -> %s", args.external_ip, args.port, res)
+    if trusted:
+        bt.http_auth.configure_verifier(STATE["hotkey_ss58"], trusted_sender_schemes=trusted)
 
-    log.info("Starting miner hotkey=%s on %s:%d", STATE["hotkey_ss58"], args.host, args.port)
+    log.info("Starting miner hotkey=%s on %s:%d (trusted=%d)", STATE["hotkey_ss58"], args.host, args.port, len(trusted))
     uvicorn.run(app, host=args.host, port=args.port)
 
 
