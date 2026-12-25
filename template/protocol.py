@@ -1,29 +1,25 @@
 """
-protocol.py — Calibrated Prediction Scoring Subnet
+protocol.py — Calibrated Prediction Scoring Subnet (Bittensor v11)
 
-Defines the Synapse exchanged between Validators and Miners over Bittensor.
+Plain Pydantic request/response models sent over HTTP JSON and authenticated
+with `bittensor.http_auth` signed headers.
 """
 
-import bittensor as bt
 from typing import Optional
+from pydantic import BaseModel, Field
 
 
-class PredictionSynapse(bt.Synapse):
-    """
-    Validator -> Miner: "What is the probability that `asset` will be higher
-    at `resolve_at` (Unix seconds) than at `reference_ts`?"
+class PredictionRequest(BaseModel):
+    """Validator -> Miner: probability that `asset` rises from `reference_ts` to `resolve_at`."""
 
-    Miner -> Validator: fills in `prob_up` in [0.0, 1.0].
-    """
-
-    # ---- Filled by the Validator ----
     asset: str = "BTCUSDT"
-    reference_ts: Optional[float] = None
-    resolve_at: Optional[float] = None
-    request_id: Optional[str] = None
+    reference_ts: float
+    resolve_at: float
+    request_id: str
 
-    # ---- Filled by the Miner ----
-    prob_up: Optional[float] = None  # calibrated probability in [0.0, 1.0]
 
-    def deserialize(self) -> "PredictionSynapse":
-        return self
+class PredictionResponse(BaseModel):
+    """Miner -> Validator: calibrated probability in [0.0, 1.0]."""
+
+    request_id: str
+    prob_up: Optional[float] = Field(default=None, ge=0.0, le=1.0)

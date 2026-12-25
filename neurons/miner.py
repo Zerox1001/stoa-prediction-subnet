@@ -1,17 +1,32 @@
 """
-miner.py — Calibrated Prediction Scoring Subnet
+miner.py — Calibrated Prediction Scoring Subnet (Bittensor v11)
 
-Baseline momentum miner returning a calibrated `prob_up` in [0.0, 1.0].
+FastAPI HTTP miner returning calibrated `prob_up` in [0.0, 1.0].
+Incoming POST /predict requests are authenticated with `bt.http_auth.verify`.
 """
 
-import time
-import typing
+import argparse
+import logging
+import os
 import requests
+import uvicorn
 import bittensor as bt
+from fastapi import FastAPI, HTTPException, Request
 
-from template.protocol import PredictionSynapse
+from template.protocol import PredictionRequest, PredictionResponse
 from template.scoring import momentum_to_prob
-from template.base.miner import BaseMinerNeuron
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+log = logging.getLogger("miner")
+
+app = FastAPI(title="Calibrated Prediction Miner (Bittensor v11)")
+nonce_store = bt.http_auth.InMemoryNonceStore(retention=60.0)
+
+STATE = {
+    "hotkey_ss58": None,
+    "allow_unregistered": True,
+    "allowed_hotkeys": set(),
+}
 
 
 def fetch_recent_return(asset: str = "BTCUSDT", lookback_minutes: int = 15) -> float:
@@ -32,41 +47,80 @@ def fetch_recent_return(asset: str = "BTCUSDT", lookback_minutes: int = 15) -> f
     return (close_price - open_price) / open_price
 
 
-class PredictionMiner(BaseMinerNeuron):
+@app.get("/health")
+async def health():
+    return {"status": "ok", "hotkey": STATE["hotkey_ss58"]}
 
-    def __init__(self, config=None):
-        super().__init__(config=config)
 
-    async def forward(self, synapse: PredictionSynapse) -> PredictionSynapse:
-        try:
-            ret = fetch_recent_return(synapse.asset, lookback_minutes=15)
-            prob_up = momentum_to_prob(ret)
-        except Exception as e:
-            bt.logging.warning(f"[miner] fallback to 0.50 due to error: {e}")
-            prob_up = 0.50
+@app.post("/predict", response_model=PredictionResponse)
+async def predict(request: Request):
+    body = await request.body()
+    self_hk = STATE["hotkey_ss58"]
+    if not self_hk:
+        raise HTTPException(status_code=503, detail="Miner hotkey not initialized")
 
-        synapse.prob_up = round(prob_up, 4)
-        bt.logging.info(
-            f"[miner] asset={synapse.asset} req={synapse.request_id} prob_up={synapse.prob_up:.4f}"
+    try:
+        caller = bt.http_auth.verify(
+            request.headers,
+            body,
+            method="POST",
+            path="/predict",
+            self_hotkey_ss58=self_hk,
+            nonce_store=nonce_store,
         )
-        return synapse
+    except bt.http_auth.AuthError as e:
+        raise HTTPException(status_code=401, detail=f"Auth failed: {e}")
 
-    async def blacklist(self, synapse: PredictionSynapse) -> typing.Tuple[bool, str]:
-        if synapse.dendrite is None or synapse.dendrite.hotkey is None:
-            return True, "Missing hotkey"
-        if synapse.dendrite.hotkey not in self.metagraph.hotkeys:
-            return True, "Unrecognized hotkey"
-        return False, "Allowed"
+    if not STATE["allow_unregistered"] and caller.hotkey_ss58 not in STATE["allowed_hotkeys"]:
+        raise HTTPException(status_code=403, detail="Caller hotkey not in metagraph")
 
-    async def priority(self, synapse: PredictionSynapse) -> float:
-        if synapse.dendrite is None or synapse.dendrite.hotkey is None:
-            return 0.0
-        uid = self.metagraph.hotkeys.index(synapse.dendrite.hotkey)
-        return float(self.metagraph.S[uid])
+    try:
+        req = PredictionRequest.model_validate_json(body)
+    except Exception as e:
+        raise HTTPException(status_code=422, detail=f"Invalid request payload: {e}")
+
+    try:
+        ret = fetch_recent_return(req.asset, lookback_minutes=15)
+        prob_up = momentum_to_prob(ret)
+    except Exception as e:
+        log.warning("fallback to 0.50 due to error: %s", e)
+        prob_up = 0.50
+
+    prob_up = round(prob_up, 4)
+    log.info(
+        "caller=%s asset=%s req=%s prob_up=%.4f",
+        caller.hotkey_ss58[:8],
+        req.asset,
+        req.request_id[:8],
+        prob_up,
+    )
+    return PredictionResponse(request_id=req.request_id, prob_up=prob_up)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--wallet", default="owner")
+    parser.add_argument("--hotkey", default="miner")
+    parser.add_argument("--wallet-path", default=os.path.expanduser("~/.bittensor/wallets"))
+    parser.add_argument("--netuid", type=int, default=None)
+    parser.add_argument("--network", default="test")
+    parser.add_argument("--host", default="0.0.0.0")
+    parser.add_argument("--port", type=int, default=8091)
+    parser.add_argument("--strict-metagraph", action="store_true")
+    args = parser.parse_args()
+
+    wallet = bt.Wallet(name=args.wallet, hotkey=args.hotkey, path=args.wallet_path)
+    STATE["hotkey_ss58"] = wallet.hotkey.ss58_address
+    STATE["allow_unregistered"] = not args.strict_metagraph
+
+    if args.strict_metagraph and args.netuid is not None:
+        sub = bt.Subtensor(network=args.network)
+        mg = sub.metagraph(args.netuid)
+        STATE["allowed_hotkeys"] = {n.hotkey for n in mg.neurons}
+
+    log.info("Starting miner hotkey=%s on %s:%d", STATE["hotkey_ss58"], args.host, args.port)
+    uvicorn.run(app, host=args.host, port=args.port)
 
 
 if __name__ == "__main__":
-    with PredictionMiner() as miner:
-        while True:
-            bt.logging.info("Miner running...")
-            time.sleep(60)
+    main()
