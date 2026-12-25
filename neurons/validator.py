@@ -349,6 +349,8 @@ class PredictionValidator:
                 network=self.network,
             )
             log.info("set_weights result: %s", res)
+        else:
+            log.info("all weights zero (below margin %.3f); skipping set_weights", WEIGHT_MARGIN)
 
     async def run(self):
         log.info(

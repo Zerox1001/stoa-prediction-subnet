@@ -1,8 +1,11 @@
 """Unit tests importing real code from `template.scoring` and `neurons.validator`."""
 
+import asyncio
 import math
+import time
 from types import SimpleNamespace
 import pytest
+import bittensor as bt
 
 from template.scoring import (
     EMA_ALPHA,
@@ -18,7 +21,8 @@ from template.scoring import (
     sanitize_prob,
     volatility_label,
 )
-from neurons.validator import neuron_url, next_full_hour_ts
+from neurons import validator as val_mod
+from neurons.validator import PredictionValidator, neuron_url, next_full_hour_ts
 
 
 def expected_score(guess: float, true_p: float) -> float:
@@ -90,3 +94,50 @@ def test_validator_helpers():
     assert neuron_url(n_onchain, "http://127.0.0.1:8091") == "http://1.2.3.4:8091"
     n_empty = SimpleNamespace(axon=SimpleNamespace(ip="0.0.0.0", port=0))
     assert neuron_url(n_empty, "http://127.0.0.1:8091") == "http://127.0.0.1:8091"
+
+
+def test_validator_skips_set_weights_when_all_weights_zero(monkeypatch, tmp_path):
+    """When every miner's EMA is <= WEIGHT_MARGIN, validator.py must NOT call bt.set_weights."""
+    v = PredictionValidator.__new__(PredictionValidator)
+    v.wallet = SimpleNamespace(hotkey=SimpleNamespace(ss58_address="hk_val"))
+    v.netuid = 99
+    v.network = "test"
+    v.rolling_score = {"hk_m1": 0.0, "hk_m2": 0.0}
+    v.last_round_hour = {}
+
+    now = time.time()
+    v.pending = {
+        "round-zero-test": {
+            "asset": "BTCUSDT",
+            "hour_start_ts": int(now) - 3610,
+            "resolve_at": now - 10,
+            "preds": {"hk_m1": 0.70, "hk_m2": 0.50},
+            "active_hks": ["hk_m1", "hk_m2"],
+        }
+    }
+    fake_mg = SimpleNamespace(
+        neurons=[
+            SimpleNamespace(uid=0, hotkey="hk_m1"),
+            SimpleNamespace(uid=1, hotkey="hk_m2"),
+        ]
+    )
+    v.subtensor = SimpleNamespace(metagraph=lambda netuid: fake_mg)
+
+    # Single resolved round: even a good call (0.70 on high vol -> score +0.64)
+    # gives EMA = 0.002 * 0.64 = 0.00128 < WEIGHT_MARGIN (0.006), so all weights are 0.0.
+    monkeypatch.setattr(val_mod, "STATE_FILE", str(tmp_path / "state.json"))
+    monkeypatch.setattr(
+        val_mod,
+        "get_hourly_volatility_series",
+        lambda asset, hour_start: (0.02, [0.01] * VOL_LOOKBACK_HOURS, ("binance", "kraken")),
+    )
+
+    called = {"count": 0}
+    monkeypatch.setattr(bt, "set_weights", lambda **kwargs: called.__setitem__("count", called["count"] + 1))
+
+    asyncio.run(v._resolve_and_score())
+
+    assert v.rolling_score["hk_m1"] == pytest.approx(EMA_ALPHA * brier_skill_score(0.70, True))
+    assert v.rolling_score["hk_m1"] < WEIGHT_MARGIN
+    assert compute_weights(v.rolling_score, ["hk_m1", "hk_m2"], margin=WEIGHT_MARGIN) == [0.0, 0.0]
+    assert called["count"] == 0
