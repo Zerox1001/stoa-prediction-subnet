@@ -90,10 +90,10 @@ def test_validator_helpers():
     assert EMA_ALPHA == 0.002
     assert WEIGHT_MARGIN == 0.006
     assert next_full_hour_ts(3601.0) == 7200
-    n_onchain = SimpleNamespace(axon=SimpleNamespace(ip="1.2.3.4", port=8091))
-    assert neuron_url(n_onchain, "http://127.0.0.1:8091") == "http://1.2.3.4:8091"
-    n_empty = SimpleNamespace(axon=SimpleNamespace(ip="0.0.0.0", port=0))
-    assert neuron_url(n_empty, "http://127.0.0.1:8091") == "http://127.0.0.1:8091"
+    assert neuron_url({"ip": "1.2.3.4", "port": 8091}, "http://127.0.0.1:8091") == "http://1.2.3.4:8091"
+    # Chain storage returns IPv4 as uint32 int (1.2.3.4 == 16909060)
+    assert neuron_url({"ip": 16909060, "port": 8091}, "http://127.0.0.1:8091") == "http://1.2.3.4:8091"
+    assert neuron_url({"ip": 0, "port": 0}, "http://127.0.0.1:8091") == "http://127.0.0.1:8091"
 
 
 def test_validator_skips_set_weights_when_all_weights_zero(monkeypatch, tmp_path):
@@ -115,13 +115,11 @@ def test_validator_skips_set_weights_when_all_weights_zero(monkeypatch, tmp_path
             "active_hks": ["hk_m1", "hk_m2"],
         }
     }
-    fake_mg = SimpleNamespace(
-        neurons=[
-            SimpleNamespace(uid=0, hotkey="hk_m1"),
-            SimpleNamespace(uid=1, hotkey="hk_m2"),
-        ]
-    )
-    v.subtensor = SimpleNamespace(metagraph=lambda netuid: fake_mg)
+    fake_mg = {
+        "hotkeys": ["hk_m1", "hk_m2"],
+        "axons": [{"ip": 0, "port": 0}, {"ip": 0, "port": 0}],
+    }
+    v.subtensor = SimpleNamespace(read=lambda name, **kw: fake_mg)
 
     # Single resolved round: even a good call (0.70 on high vol -> score +0.64)
     # gives EMA = 0.002 * 0.64 = 0.00128 < WEIGHT_MARGIN (0.006), so all weights are 0.0.

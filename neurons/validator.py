@@ -19,6 +19,7 @@ Key properties:
 
 import argparse
 import asyncio
+import ipaddress
 import json
 import logging
 import os
@@ -144,15 +145,31 @@ def get_hourly_volatility_series(
     return median_rets[-1], median_rets[:-1], tuple(sources_used)
 
 
-def neuron_url(neuron, fallback_url: str | None = None) -> str | None:
-    """Build http://ip:port from a metagraph neuron's on-chain axon info."""
-    axon = getattr(neuron, "axon", None)
+def neuron_url(axon, fallback_url: str | None = None) -> str | None:
+    """Build http://ip:port from a metagraph axon dict/object (supports int or str IP)."""
     if axon is not None:
-        ip = getattr(axon, "ip", None)
-        port = getattr(axon, "port", 0)
+        if isinstance(axon, dict):
+            ip = axon.get("ip")
+            port = axon.get("port", 0)
+        else:
+            ip = getattr(axon, "ip", None)
+            port = getattr(axon, "port", 0)
+        if isinstance(ip, int):
+            ip = str(ipaddress.ip_address(ip)) if ip > 0 else None
         if ip and ip != "0.0.0.0" and port and int(port) > 0:
             return f"http://{ip}:{int(port)}"
     return fallback_url
+
+
+def read_metagraph_neurons(subtensor, netuid: int) -> list[dict]:
+    """Read v11.3.17 metagraph dict via subtensor.read('metagraph', netuid=...) and zip uid/hotkey/axon."""
+    mg = subtensor.read("metagraph", netuid=netuid)
+    hotkeys = mg.get("hotkeys", [])
+    axons = mg.get("axons", [None] * len(hotkeys))
+    return [
+        {"uid": uid, "hotkey": hk, "axon": axons[uid] if uid < len(axons) else None}
+        for uid, hk in enumerate(hotkeys)
+    ]
 
 
 def next_full_hour_ts(now: float) -> int:
@@ -242,24 +259,24 @@ class PredictionValidator:
         )
         body = req.model_dump_json().encode("utf-8")
 
-        mg = self.subtensor.metagraph(self.netuid)
-        active_hks = [n.hotkey for n in mg.neurons]
+        neurons = read_metagraph_neurons(self.subtensor, self.netuid)
+        active_hks = [n["hotkey"] for n in neurons]
         preds = {}
 
         async with httpx.AsyncClient() as client:
-            for n in mg.neurons:
-                url = neuron_url(n, self.miner_url)
+            for n in neurons:
+                url = neuron_url(n["axon"], self.miner_url)
                 if not url:
                     continue
                 try:
-                    data = await self._query_miner(client, url, n.hotkey, body)
+                    data = await self._query_miner(client, url, n["hotkey"], body)
                     if data.get("request_id") != request_id:
-                        log.warning("miner %s returned mismatched request_id", n.hotkey[:8])
+                        log.warning("miner %s returned mismatched request_id", n["hotkey"][:8])
                         continue
                     p = sanitize_prob(data.get("prob_high_vol"))
-                    preds[n.hotkey] = p
+                    preds[n["hotkey"]] = p
                 except Exception as e:
-                    log.debug("miner %s skipped: %s", n.hotkey[:8], e)
+                    log.debug("miner %s skipped: %s", n["hotkey"][:8], e)
 
         self.pending[request_id] = {
             "asset": asset,
@@ -332,13 +349,13 @@ class PredictionValidator:
             self._save_state()
             return
 
-        mg = self.subtensor.metagraph(self.netuid)
-        active_hotkeys = {n.hotkey for n in mg.neurons}
+        neurons = read_metagraph_neurons(self.subtensor, self.netuid)
+        active_hotkeys = {n["hotkey"] for n in neurons}
         self.rolling_score = {hk: s for hk, s in self.rolling_score.items() if hk in active_hotkeys}
         self._save_state()
 
-        uids = [n.uid for n in mg.neurons]
-        hotkeys = [n.hotkey for n in mg.neurons]
+        uids = [n["uid"] for n in neurons]
+        hotkeys = [n["hotkey"] for n in neurons]
         norm = compute_weights(self.rolling_score, hotkeys, margin=WEIGHT_MARGIN)
         if sum(norm) > 0:
             res = bt.set_weights(

@@ -150,14 +150,14 @@ def main():
     trusted = {hk: bt.CRYPTO_SR25519 for hk in args.trusted_validator}
     if args.netuid is not None:
         sub = bt.Subtensor(network=args.network)
-        mg = sub.metagraph(args.netuid)
-        STATE["allowed_hotkeys"] = {n.hotkey for n in mg.neurons}
+        mg = sub.read("metagraph", netuid=args.netuid)
+        STATE["allowed_hotkeys"] = set(mg.get("hotkeys", []))
         for hk in STATE["allowed_hotkeys"]:
             trusted.setdefault(hk, bt.CRYPTO_SR25519)
         if args.serve_axon and args.external_ip:
-            res = sub.submit(
+            res = sub.execute(
                 bt.ServeAxon(netuid=args.netuid, ip=args.external_ip, port=args.port, protocol=4, version=1),
-                wallet=wallet,
+                wallet,
             )
             log.info("ServeAxon published %s:%d -> %s", args.external_ip, args.port, res)
     if trusted:
