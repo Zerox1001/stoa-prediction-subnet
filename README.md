@@ -34,7 +34,7 @@ flowchart LR
 - **Warm-up time (~1.5 days):** With `EMA_ALPHA = 0.002`, `WEIGHT_MARGIN = 0.006`, and 3 assets × 1 round/hour (72 rounds/day), weights need **about 1.5 days of rounds** (~111 rounds for a `+0.030` skill miner) to appear. While every weight is zero, `validator.py` skips calling `bt.set_weights`.
 - **Warm-up variance & OOS margin drift:** Over shorter windows (500 rounds), `WEIGHT_MARGIN = 0.006` increases zero-weight windows (`20.5%` in backtest). In a strict 3-period split (selecting margin on Period 2 -> testing untouched Period 3), the Period 2 peak (`0.008`) had `8.3%` zero-weight windows at N=2000 on Period 3 (`76.4%` skilled weight, `0.1%` random weight).
 - **Cheap-baseline share:** Simple calibrated baselines (`last_hour`, `hour_of_day`) have small positive skill (`+0.005` to `+0.008`) and still capture ~17–19% combined weight at 2,000 rounds.
-- **Status:** Not yet tested on Bittensor testnet (verified locally with unit tests, 6.3-month backtest, and 2-miner signed HTTP E2E test).
+- **Status:** Live on **Bittensor Testnet NetUID `794`** (registered at block `8746453`, subnet started, UID 0 validator holding `validator_permit=True`, UID 1 causal logreg miner answering signed `bt.http_auth` requests, live rounds resolving via `('binance', 'kraken')` closed-candle oracle). On-chain `set_weights` is intentionally skipped during warm-up until a miner's EMA exceeds `WEIGHT_MARGIN = 0.006` (~1.5+ days of live rounds, without lowering the margin).
 
 ## Files
 - `template/scoring.py` — Shared volatility labeling, Brier skill score, causal logistic regression, and margin weight calculation

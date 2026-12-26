@@ -22,11 +22,11 @@ Source: https://www.hackquest.io/hackathons/2026-Bittensor-Global-Hackathon
 - Prizes paid in on-chain **USDC** within 30 days of winner announcement (subject to KYC/sanctions verification).
 
 ## Required Submission Checklist (Track 1)
-- [ ] **Project Overview & Track Selection** (`Build a Subnet`)
-- [ ] **Public GitHub Repository** (open-source, setup instructions, technical docs, working prototype)
+- [x] **Project Overview & Track Selection** (`Build a Subnet`)
+- [x] **Public GitHub Repository** (`https://github.com/Zerox1001/stoa-prediction-subnet`)
 - [ ] **Demo Video / Live Walkthrough** (2–3 minutes)
-- [ ] **Live Bittensor Testnet Deployment** with **Testnet NetUID** *(Track 1 required)*
-- [ ] **Short Pitch** (deck or written summary covering go-to-market)
+- [x] **Live Bittensor Testnet Deployment** with **Testnet NetUID `794`** *(Track 1 required)*
+- [x] **Short Pitch** (`PITCH.md`)
 
 ## Judging Rubric (Track 1)
 | Criterion | Weight |
@@ -44,10 +44,10 @@ Source: https://www.hackquest.io/hackathons/2026-Bittensor-Global-Hackathon
 
 ## Your Copy-Paste HackQuest Submission
 
-- **Project Name:** Calibrated Prediction Scoring Subnet
+- **Project Name:** Hourly Volatility-Regime Prediction Subnet
 - **Track:** Build a Subnet (Track 1)
-- **GitHub Repo:** `<PASTE_YOUR_PUBLIC_GITHUB_URL>`
-- **Testnet NetUID:** `<PASTE_YOUR_TESTNET_NETUID>`
+- **GitHub Repo:** `https://github.com/Zerox1001/stoa-prediction-subnet`
+- **Testnet NetUID:** `794` (Bittensor Testnet, registered at block `8746453`, started, UID 0 validator `validator_permit=True`, UID 1 causal logreg miner)
 - **Demo Video:** `<PASTE_YOUR_VIDEO_URL>`
 
 ### Short Description

@@ -14,8 +14,9 @@ wallets/
 coldkey*
 hotkey*
 
-# Validator runtime state
+# Validator runtime state & logs
 validator_state.json
+logs/
 
 # OS / editor
 .DS_Store
