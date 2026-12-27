@@ -30,11 +30,14 @@ flowchart LR
   - Causal 4-feature logistic regression (`+0.0301` mean Brier skill) vs. 20 `{0.45, 0.55}` random miners + 3 calibrated cheap baselines (`last_hour`, `same_hr_yest`, `hour_of_day`):
   - At `EMA_ALPHA = 0.002`, `WEIGHT_MARGIN = 0.006`, 2,000 rounds: skilled model captures **99.5%** weight (without cheap baselines) / **82.5%** (with cheap baselines), random miners drop to **0.4–0.5%**, and skilled zero-weight windows drop to **0.0%**.
 
-## Known Limitations
+## Known Limitations & Live Testnet Honesty
 - **Warm-up time (~1.5 days):** With `EMA_ALPHA = 0.002`, `WEIGHT_MARGIN = 0.006`, and 3 assets × 1 round/hour (72 rounds/day), weights need **about 1.5 days of rounds** (~111 rounds for a `+0.030` skill miner) to appear. While every weight is zero, `validator.py` skips calling `bt.set_weights`.
-- **Warm-up variance & OOS margin drift:** Over shorter windows (500 rounds), `WEIGHT_MARGIN = 0.006` increases zero-weight windows (`20.5%` in backtest). In a strict 3-period split (selecting margin on Period 2 -> testing untouched Period 3), the Period 2 peak (`0.008`) had `8.3%` zero-weight windows at N=2000 on Period 3 (`76.4%` skilled weight, `0.1%` random weight).
+- **Warm-up variance & OOS margin drift:** Over shorter windows (500 rounds), `WEIGHT_MARGIN = 0.006` increases zero-weight windows (`20.5%` in backtest). In a strict 3-period split (selecting margin on Period 2 → testing untouched Period 3), only `0.000` and Period 2's chosen `0.008` were evaluated on Period 3 (`0.008` had `8.3%` zero-weight windows at N=2000, `76.4%` skilled weight, `0.1%` random weight). **`WEIGHT_MARGIN = 0.006` itself was not tested on the untouched Period 3 split.**
 - **Cheap-baseline share:** Simple calibrated baselines (`last_hour`, `hour_of_day`) have small positive skill (`+0.005` to `+0.008`) and still capture ~17–19% combined weight at 2,000 rounds.
-- **Status:** Live on **Bittensor Testnet NetUID `794`** (registered at block `8746453`, subnet started, UID 0 validator holding `validator_permit=True`, UID 1 causal logreg miner answering signed `bt.http_auth` requests, live rounds resolving via `('binance', 'kraken')` closed-candle oracle). On-chain `set_weights` is intentionally skipped during warm-up until a miner's EMA exceeds `WEIGHT_MARGIN = 0.006` (~1.5+ days of live rounds, without lowering the margin).
+- **Live Testnet Status (NetUID `794`):**
+  - Registered at block `8746453`, subnet started, UID 0 validator (`5DtTrn5h...`) holds `validator_permit=True`, UID 1 causal logreg miner (`5DetueuW...`) answers signed `bt.http_auth` requests.
+  - **42 unique resolved rounds** (`0` errors) across `('binance', 'coinbase', 'kraken')`; on-chain timelocked commit-reveal weight submission succeeded via **extrinsic `8750882-0007`** (`block_hash=0x51aebc2db50653dd6f9922dd6008b66fdb41b9f4d19a5bef83440ffc422286ed`), revealing live on-chain **`weights: {0: {1: 1.0}}`**.
+  - **Honest caveats:** Currently **one local miner** is running; **42 live rounds is too small a sample to demonstrate statistical skill** on its own (skill evidence comes from the 6.3-month / 8,718-round backtest); **3 early rounds expired** (`>60s` past `resolve_at`) when WSL2 auto-suspended before an interactive Ubuntu terminal was kept attached.
 
 ## Files
 - `template/scoring.py` — Shared volatility labeling, Brier skill score, causal logistic regression, and margin weight calculation
