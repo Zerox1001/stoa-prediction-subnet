@@ -51,6 +51,7 @@ HOUR_SECONDS = 3600
 REQUEST_TIMEOUT = 10.0
 EXPIRE_AFTER_SECONDS = 60
 STATE_FILE = "validator_state.json"
+ROUNDS_LOG_FILE = "public_rounds.jsonl"
 
 
 def _fetch_binance_hourly(asset: str, resolve_at: int, bars: int) -> dict[int, float]:
@@ -162,15 +163,23 @@ def neuron_url(axon, fallback_url: str | None = None) -> str | None:
     return fallback_url
 
 
-def read_metagraph_neurons(subtensor, netuid: int) -> list[dict]:
-    """Read v11.3.17 metagraph dict via subtensor.read('metagraph', netuid=...) and zip uid/hotkey/axon."""
+def read_metagraph_snapshot(subtensor, netuid: int) -> tuple[list[dict], str | None]:
+    """Read v11.3.17 metagraph dict and return (neurons_list, owner_hotkey)."""
     mg = subtensor.read("metagraph", netuid=netuid)
     hotkeys = mg.get("hotkeys", [])
     axons = mg.get("axons", [None] * len(hotkeys))
-    return [
+    neurons = [
         {"uid": uid, "hotkey": hk, "axon": axons[uid] if uid < len(axons) else None}
         for uid, hk in enumerate(hotkeys)
     ]
+    owner_hk = mg.get("owner_hotkey") or (hotkeys[0] if hotkeys else None)
+    return neurons, owner_hk
+
+
+def read_metagraph_neurons(subtensor, netuid: int) -> list[dict]:
+    """Read v11.3.17 metagraph dict via subtensor.read('metagraph', netuid=...) and zip uid/hotkey/axon."""
+    neurons, _ = read_metagraph_snapshot(subtensor, netuid)
+    return neurons
 
 
 def next_full_hour_ts(now: float) -> int:
@@ -188,6 +197,7 @@ class PredictionValidator:
         miner_url: str | None = None,
         miner_urls: dict[str, str] | None = None,
         state_file: str = STATE_FILE,
+        rounds_log: str = ROUNDS_LOG_FILE,
     ):
         self.wallet = wallet
         self.netuid = netuid
@@ -195,6 +205,7 @@ class PredictionValidator:
         self.miner_url = miner_url
         self.miner_urls = dict(miner_urls or {})
         self.state_file = state_file
+        self.rounds_log = rounds_log
         self.subtensor = bt.Subtensor(network=network)
         self.pending = {}
         self.rolling_score = {}
@@ -230,6 +241,16 @@ class PredictionValidator:
                 )
         except Exception as e:
             log.warning("failed to save %s: %s", path, e)
+
+    def _append_public_round(self, record: dict):
+        path = getattr(self, "rounds_log", ROUNDS_LOG_FILE)
+        if not path:
+            return
+        try:
+            with open(path, "a", encoding="utf-8") as f:
+                f.write(json.dumps(record, sort_keys=True) + "\n")
+        except Exception as e:
+            log.warning("failed to append %s: %s", path, e)
 
     def _next_due_asset(self, target_hour: int):
         """Return an asset that has not yet had a round issued for `target_hour`."""
@@ -345,9 +366,13 @@ class PredictionValidator:
                 continue
 
             p_base = causal_baseline_prob(past_168)
+            med_7d = float(statistics.median(past_168))
             preds = data["preds"]
+            round_scores = {}
             for hotkey in data.get("active_hks", list(preds.keys())):
                 score = brier_skill_score(preds[hotkey], is_high_vol, baseline_prob=p_base) if hotkey in preds else 0.0
+                if hotkey in preds:
+                    round_scores[hotkey] = round(score, 6)
                 prev = self.rolling_score.get(hotkey, 0.0)
                 self.rolling_score[hotkey] = EMA_ALPHA * score + (1.0 - EMA_ALPHA) * prev
                 any_scored = True
@@ -363,19 +388,44 @@ class PredictionValidator:
                     self.rolling_score[hotkey],
                 )
 
+            self._append_public_round(
+                {
+                    "round_id": rid,
+                    "asset": asset,
+                    "hour_start_ts": hour_start,
+                    "resolve_at": int(data["resolve_at"]),
+                    "resolved_ts": round(time.time(), 3),
+                    "sources": list(sources),
+                    "next_abs_return": round(next_ret, 8),
+                    "median_7d_return": round(med_7d, 8),
+                    "outcome": bool(is_high_vol),
+                    "baseline_prob": round(p_base, 6),
+                    "predictions": {hk: round(float(p), 6) for hk, p in preds.items()},
+                    "scores": round_scores,
+                }
+            )
+
         if not any_scored:
             self._save_state()
             return
 
-        neurons = read_metagraph_neurons(self.subtensor, self.netuid)
+        neurons, owner_hk = read_metagraph_snapshot(self.subtensor, self.netuid)
         active_hotkeys = {n["hotkey"] for n in neurons}
         self.rolling_score = {hk: s for hk, s in self.rolling_score.items() if hk in active_hotkeys}
         self._save_state()
 
         uids = [n["uid"] for n in neurons]
         hotkeys = [n["hotkey"] for n in neurons]
-        norm = compute_weights(self.rolling_score, hotkeys, margin=WEIGHT_MARGIN)
+        norm = compute_weights(self.rolling_score, hotkeys, margin=WEIGHT_MARGIN, burn_hotkey=owner_hk)
         if sum(norm) > 0:
+            if owner_hk in hotkeys and norm[hotkeys.index(owner_hk)] == 1.0:
+                burn_uid = uids[hotkeys.index(owner_hk)]
+                log.info(
+                    "no miner above margin %.3f; burning 100%% weight to owner uid=%d (%s)",
+                    WEIGHT_MARGIN,
+                    burn_uid,
+                    owner_hk[:8],
+                )
             res = bt.set_weights(
                 netuid=self.netuid,
                 weights=norm,
@@ -385,7 +435,7 @@ class PredictionValidator:
             )
             log.info("set_weights result: %s", res)
         else:
-            log.info("all weights zero (below margin %.3f); skipping set_weights", WEIGHT_MARGIN)
+            log.info("all weights zero and no burn hotkey found; skipping set_weights")
 
     async def run(self):
         log.info(
@@ -430,6 +480,7 @@ def main():
         help="Map a specific local hotkey to its URL: HOTKEY=http://127.0.0.1:PORT (repeatable)",
     )
     parser.add_argument("--state-file", default=STATE_FILE)
+    parser.add_argument("--rounds-log", default=ROUNDS_LOG_FILE)
     args = parser.parse_args()
 
     wallet = bt.Wallet(name=args.wallet, hotkey=args.hotkey, path=args.wallet_path)
@@ -440,6 +491,7 @@ def main():
         miner_url=args.miner_url,
         miner_urls=parse_miner_map(args.miner_map),
         state_file=args.state_file,
+        rounds_log=args.rounds_log,
     )
     asyncio.run(validator.run())
 

@@ -172,13 +172,25 @@ def compute_weights(
     rolling_scores: Mapping[str, float],
     hotkeys: Sequence[str],
     margin: float = WEIGHT_MARGIN,
+    burn_hotkey: Optional[str] = None,
 ) -> list[float]:
     """
     Convert long-run EMA scores to normalized weights via `max(0.0, ema - margin)`.
-    Returns all zeros if no hotkey exceeds `margin`.
+
+    - If `burn_hotkey` is provided, it is excluded from miner competition.
+    - When at least one miner exceeds `margin`, weights are normalized across those miners.
+    - When no miner exceeds `margin` and `burn_hotkey` is in `hotkeys`, 100% weight (1.0)
+      is assigned to `burn_hotkey` (the subnet burn/owner UID).
     """
-    raw = [max(0.0, float(rolling_scores.get(hk, 0.0)) - margin) for hk in hotkeys]
+    raw = [
+        0.0
+        if (burn_hotkey is not None and hk == burn_hotkey)
+        else max(0.0, float(rolling_scores.get(hk, 0.0)) - margin)
+        for hk in hotkeys
+    ]
     total = sum(raw)
-    if total <= 0.0:
-        return [0.0 for _ in hotkeys]
-    return [w / total for w in raw]
+    if total > 0.0:
+        return [w / total for w in raw]
+    if burn_hotkey is not None and burn_hotkey in hotkeys:
+        return [1.0 if hk == burn_hotkey else 0.0 for hk in hotkeys]
+    return [0.0 for _ in hotkeys]

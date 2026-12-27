@@ -24,6 +24,8 @@ from template.scoring import (
 )
 from neurons import validator as val_mod
 from neurons.validator import PredictionValidator, neuron_url, next_full_hour_ts
+import verify as verify_mod
+import report as report_mod
 
 
 def expected_score(guess: float, true_p: float) -> float:
@@ -72,6 +74,24 @@ def test_compute_weights_with_margin():
     assert w == [1.0, 0.0, 0.0]
     assert compute_weights({"a": 0.002}, ["a"], margin=WEIGHT_MARGIN) == [0.0]
 
+    # Burn UID fallback when no miner exceeds margin
+    w_burn = compute_weights(
+        {"owner": 0.0, "m1": 0.002, "m2": -0.01},
+        ["owner", "m1", "m2"],
+        margin=WEIGHT_MARGIN,
+        burn_hotkey="owner",
+    )
+    assert w_burn == [1.0, 0.0, 0.0]
+
+    # When a miner exceeds margin, burn UID gets 0.0
+    w_miner = compute_weights(
+        {"owner": 0.05, "m1": 0.020, "m2": 0.001},
+        ["owner", "m1", "m2"],
+        margin=WEIGHT_MARGIN,
+        burn_hotkey="owner",
+    )
+    assert w_miner == [0.0, 1.0, 0.0]
+
 
 def test_logreg_fit_and_predict_bounds():
     # Synthetic alternating volatility clusters (strictly positive closes)
@@ -119,47 +139,74 @@ def test_validator_helpers():
     assert neuron_url({"ip": 0, "port": 0}, "http://127.0.0.1:8091") == "http://127.0.0.1:8091"
 
 
-def test_validator_skips_set_weights_when_all_weights_zero(monkeypatch, tmp_path):
-    """When every miner's EMA is <= WEIGHT_MARGIN, validator.py must NOT call bt.set_weights."""
+def test_validator_burns_to_owner_uid_and_logs_verifiable_round(monkeypatch, tmp_path):
+    """When no miner exceeds WEIGHT_MARGIN, validator.py burns weight=1.0 to owner UID 0 and writes public_rounds.jsonl."""
     v = PredictionValidator.__new__(PredictionValidator)
-    v.wallet = SimpleNamespace(hotkey=SimpleNamespace(ss58_address="hk_val"))
-    v.netuid = 99
+    v.wallet = SimpleNamespace(hotkey=SimpleNamespace(ss58_address="hk_owner"))
+    v.netuid = 794
     v.network = "test"
-    v.rolling_score = {"hk_m1": 0.0, "hk_m2": 0.0}
+    v.state_file = str(tmp_path / "state.json")
+    v.rounds_log = str(tmp_path / "public_rounds.jsonl")
+    v.rolling_score = {"hk_owner": 0.0, "hk_m1": 0.0, "hk_m2": 0.0}
     v.last_round_hour = {}
 
     now = time.time()
+    past_168 = [0.01] * VOL_LOOKBACK_HOURS
     v.pending = {
-        "round-zero-test": {
+        "round-burn-audit": {
             "asset": "BTCUSDT",
             "hour_start_ts": int(now) - 3610,
             "resolve_at": now - 10,
             "preds": {"hk_m1": 0.70, "hk_m2": 0.50},
-            "active_hks": ["hk_m1", "hk_m2"],
+            "active_hks": ["hk_owner", "hk_m1", "hk_m2"],
         }
     }
     fake_mg = {
-        "hotkeys": ["hk_m1", "hk_m2"],
-        "axons": [{"ip": 0, "port": 0}, {"ip": 0, "port": 0}],
+        "owner_hotkey": "hk_owner",
+        "hotkeys": ["hk_owner", "hk_m1", "hk_m2"],
+        "axons": [{"ip": 0, "port": 0}] * 3,
     }
     v.subtensor = SimpleNamespace(read=lambda name, **kw: fake_mg)
 
-    # Single resolved round: even a good call (0.70 on high vol -> score +0.64)
-    # gives EMA = 0.002 * 0.64 = 0.00128 < WEIGHT_MARGIN (0.006), so all weights are 0.0.
-    monkeypatch.setattr(val_mod, "STATE_FILE", str(tmp_path / "state.json"))
-    monkeypatch.setattr(
-        val_mod,
-        "get_hourly_volatility_series",
-        lambda asset, hour_start: (0.02, [0.01] * VOL_LOOKBACK_HOURS, ("binance", "kraken")),
+    fake_oracle = lambda asset, hour_start, exchanges=("binance", "coinbase", "kraken"): (
+        0.02,
+        past_168,
+        ("binance", "kraken"),
     )
+    monkeypatch.setattr(val_mod, "get_hourly_volatility_series", fake_oracle)
 
-    called = {"count": 0}
-    monkeypatch.setattr(bt, "set_weights", lambda **kwargs: called.__setitem__("count", called["count"] + 1))
+    weight_calls = []
+    monkeypatch.setattr(bt, "set_weights", lambda **kwargs: weight_calls.append(kwargs) or "ok")
 
     asyncio.run(v._resolve_and_score())
 
-    expected_p_base = causal_baseline_prob([0.01] * VOL_LOOKBACK_HOURS)
+    expected_p_base = causal_baseline_prob(past_168)
     assert v.rolling_score["hk_m1"] == pytest.approx(EMA_ALPHA * brier_skill_score(0.70, True, baseline_prob=expected_p_base))
     assert v.rolling_score["hk_m1"] < WEIGHT_MARGIN
-    assert compute_weights(v.rolling_score, ["hk_m1", "hk_m2"], margin=WEIGHT_MARGIN) == [0.0, 0.0]
-    assert called["count"] == 0
+
+    # Burn UID (UID 0 == hk_owner) must receive 1.0 weight when no miner exceeds WEIGHT_MARGIN
+    assert len(weight_calls) == 1
+    assert weight_calls[0]["uids"] == [0, 1, 2]
+    assert weight_calls[0]["weights"] == [1.0, 0.0, 0.0]
+
+    # verify.py independently recomputes and passes on the logged public_rounds.jsonl
+    res_ok = verify_mod.verify_file(v.rounds_log, oracle_fn=fake_oracle)
+    assert res_ok["total"] == 1 and res_ok["passed"] == 1 and res_ok["failed"] == 0
+
+    # Tampering a score in public_rounds.jsonl must be caught by verify.py
+    tampered_path = tmp_path / "tampered.jsonl"
+    rec = report_mod.load_rounds(v.rounds_log)[0]
+    rec["scores"]["hk_m1"] = 0.999999
+    tampered_path.write_text(val_mod.json.dumps(rec) + "\n", encoding="utf-8")
+    res_bad = verify_mod.verify_file(str(tampered_path), oracle_fn=fake_oracle)
+    assert res_bad["failed"] == 1
+
+    # report.py summarizes sample size and per-miner metrics vs baseline
+    summary = report_mod.summarize_rounds(report_mod.load_rounds(v.rounds_log))
+    assert summary["total_rounds"] == 1
+    assert summary["miners"]["hk_m1"]["n"] == 1
+    assert summary["miners"]["hk_m1"]["mean_skill"] == pytest.approx(
+        brier_skill_score(0.70, True, baseline_prob=expected_p_base), abs=1e-5
+    )
+    txt = report_mod.format_report(summary)
+    assert "n=1 rounds (<200)" in txt
