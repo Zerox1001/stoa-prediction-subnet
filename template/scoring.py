@@ -10,25 +10,53 @@ from typing import Mapping, Optional, Sequence
 import numpy as np
 
 EMA_ALPHA = 0.002
-WEIGHT_MARGIN = 0.006
+WEIGHT_MARGIN = 0.004
 VOL_LOOKBACK_HOURS = 168
 
 
-def brier_skill_score(prob_high_vol: float, is_high_vol: bool) -> float:
+def causal_baseline_prob(
+    past_abs_returns: Sequence[float],
+    lookback: int = VOL_LOOKBACK_HOURS,
+) -> float:
     """
-    Strictly proper Brier skill score (UNCLIPPED per round).
+    Simple strictly causal baseline forecast computed by the validator from
+    the past `lookback` (168) hourly |log returns| alone:
+      - last_high: 1.0 if most recent closed hour > 7d median else 0.0
+      - hod_rate:  Laplace-smoothed rate at the same UTC hour over past 7 days
+                   (indices 0, 24, 48, 72, 96, 120, 144 of the 168h window)
+    """
+    if len(past_abs_returns) < lookback:
+        raise ValueError(f"Need at least {lookback} past returns, got {len(past_abs_returns)}")
+    window = past_abs_returns[-lookback:]
+    med = float(statistics.median(window))
+    if med <= 0.0:
+        return 0.50
+    last_high = 1.0 if window[-1] > med else 0.0
+    same_hod = window[0::24]
+    hod_hits = sum(1.0 for v in same_hod if v > med)
+    hod_rate = (hod_hits + 1.0) / (len(same_hod) + 2.0)
+    p = 0.50 + 0.12 * (last_high - 0.50) + 0.35 * (hod_rate - 0.50)
+    return max(0.05, min(0.95, p))
 
-    Range: [-3.0, 1.0].
-      - Honest calibrated prob strictly maximizes expected score.
-      - Always predicting 0.5 yields 0.0 every round.
-      - Wrong confident call (e.g. 1.0 when low vol) yields -3.0.
 
-    IMPORTANT: Apply `max(0.0, ema - margin)` ONLY when converting the
-    long-run EMA to validator weights — never clip individual rounds.
+def brier_skill_score(
+    prob_high_vol: float,
+    is_high_vol: bool,
+    baseline_prob: float = 0.5,
+) -> float:
+    """
+    Strictly proper baseline-relative Brier skill score (UNCLIPPED per round):
+      score = (baseline_brier - miner_brier) / 0.25
+
+    - Copying `baseline_prob` yields exact 0.0 every round.
+    - When `baseline_prob == 0.5`, reduces identically to `1.0 - (p - y)^2 / 0.25`.
+    - Honest calibrated probabilities strictly maximize expected score.
+    - Apply `max(0.0, ema - margin)` ONLY at weight-setting, never per round.
     """
     y = 1.0 if is_high_vol else 0.0
-    brier = (prob_high_vol - y) ** 2
-    return 1.0 - (brier / 0.25)
+    brier_base = (baseline_prob - y) ** 2
+    brier_miner = (prob_high_vol - y) ** 2
+    return (brier_base - brier_miner) / 0.25
 
 
 def sanitize_prob(value) -> float:
@@ -77,19 +105,21 @@ def extract_vol_features(
     lookback: int = VOL_LOOKBACK_HOURS,
 ) -> list[float]:
     """
-    Strictly causal 4-feature vector from the past `lookback` hourly |log returns|:
-      [1.0, log1p(vol_1h / med_7d), log1p(mean_6h / med_7d), log1p(mean_24h / med_7d)]
+    Strictly causal 5-feature vector from the past `lookback` hourly |log returns|:
+      [1.0, log1p(vol_1h/med), log1p(mean_6h/med), log1p(mean_24h/med), hod_rate - 0.5]
     """
     if len(past_abs_returns) < lookback:
         raise ValueError(f"Need at least {lookback} past returns, got {len(past_abs_returns)}")
     window = past_abs_returns[-lookback:]
     med = float(statistics.median(window))
     if med <= 0.0:
-        return [1.0, 0.0, 0.0, 0.0]
+        return [1.0, 0.0, 0.0, 0.0, 0.0]
     r1 = window[-1] / med
     r6 = (sum(window[-6:]) / 6.0) / med
     r24 = (sum(window[-24:]) / 24.0) / med
-    return [1.0, math.log1p(r1), math.log1p(r6), math.log1p(r24)]
+    same_hod = window[0::24]
+    hod_rate = (sum(1.0 for v in same_hod if v > med) + 1.0) / (len(same_hod) + 2.0)
+    return [1.0, math.log1p(r1), math.log1p(r6), math.log1p(r24), hod_rate - 0.5]
 
 
 def fit_vol_logreg(

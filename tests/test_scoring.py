@@ -13,6 +13,7 @@ from template.scoring import (
     WEIGHT_MARGIN,
     abs_log_return,
     brier_skill_score,
+    causal_baseline_prob,
     compute_abs_log_returns,
     compute_weights,
     extract_vol_features,
@@ -66,7 +67,7 @@ def test_volatility_label_and_tie_skip():
 
 
 def test_compute_weights_with_margin():
-    scores = {"a": 0.030, "b": 0.005, "c": -0.010}
+    scores = {"a": 0.030, "b": 0.003, "c": -0.010}
     w = compute_weights(scores, ["a", "b", "c"], margin=WEIGHT_MARGIN)
     assert w == [1.0, 0.0, 0.0]
     assert compute_weights({"a": 0.002}, ["a"], margin=WEIGHT_MARGIN) == [0.0]
@@ -83,12 +84,34 @@ def test_logreg_fit_and_predict_bounds():
     p = predict_vol_prob(rets, weights, lookback=VOL_LOOKBACK_HOURS)
     assert 0.05 <= p <= 0.95
     assert abs_log_return(100.0, 100.0) == 0.0
-    assert len(extract_vol_features(rets)) == 4
+    assert len(extract_vol_features(rets)) == 5
+
+
+def test_baseline_relative_scoring_and_copier_zero():
+    # Build past 168 returns where last hour is high and same-hour-of-day is mostly high
+    past = [0.005] * VOL_LOOKBACK_HOURS
+    for idx in range(0, VOL_LOOKBACK_HOURS, 24):
+        past[idx] = 0.020
+    past[-1] = 0.025
+    p_base = causal_baseline_prob(past)
+    assert 0.50 < p_base <= 0.95
+
+    # Copying the validator's baseline earns exact 0.0 on both outcomes
+    assert brier_skill_score(p_base, True, baseline_prob=p_base) == 0.0
+    assert brier_skill_score(p_base, False, baseline_prob=p_base) == 0.0
+
+    # Strictly proper for arbitrary baseline_prob != 0.5
+    true_p = 0.72
+    e_honest = true_p * brier_skill_score(true_p, True, p_base) + (1 - true_p) * brier_skill_score(true_p, False, p_base)
+    e_base = true_p * brier_skill_score(p_base, True, p_base) + (1 - true_p) * brier_skill_score(p_base, False, p_base)
+    e_const05 = true_p * brier_skill_score(0.5, True, p_base) + (1 - true_p) * brier_skill_score(0.5, False, p_base)
+    assert e_honest > e_base == 0.0
+    assert e_honest > e_const05
 
 
 def test_validator_helpers():
     assert EMA_ALPHA == 0.002
-    assert WEIGHT_MARGIN == 0.006
+    assert WEIGHT_MARGIN == 0.004
     assert next_full_hour_ts(3601.0) == 7200
     assert neuron_url({"ip": "1.2.3.4", "port": 8091}, "http://127.0.0.1:8091") == "http://1.2.3.4:8091"
     # Chain storage returns IPv4 as uint32 int (1.2.3.4 == 16909060)
@@ -135,7 +158,8 @@ def test_validator_skips_set_weights_when_all_weights_zero(monkeypatch, tmp_path
 
     asyncio.run(v._resolve_and_score())
 
-    assert v.rolling_score["hk_m1"] == pytest.approx(EMA_ALPHA * brier_skill_score(0.70, True))
+    expected_p_base = causal_baseline_prob([0.01] * VOL_LOOKBACK_HOURS)
+    assert v.rolling_score["hk_m1"] == pytest.approx(EMA_ALPHA * brier_skill_score(0.70, True, baseline_prob=expected_p_base))
     assert v.rolling_score["hk_m1"] < WEIGHT_MARGIN
     assert compute_weights(v.rolling_score, ["hk_m1", "hk_m2"], margin=WEIGHT_MARGIN) == [0.0, 0.0]
     assert called["count"] == 0

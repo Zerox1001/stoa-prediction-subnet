@@ -36,6 +36,7 @@ from template.scoring import (
     VOL_LOOKBACK_HOURS,
     WEIGHT_MARGIN,
     brier_skill_score,
+    causal_baseline_prob,
     compute_abs_log_returns,
     compute_weights,
     sanitize_prob,
@@ -343,19 +344,21 @@ class PredictionValidator:
                 log.info("round=%s %s exact tie at median; skipped", rid[:8], asset)
                 continue
 
+            p_base = causal_baseline_prob(past_168)
             preds = data["preds"]
             for hotkey in data.get("active_hks", list(preds.keys())):
-                score = brier_skill_score(preds[hotkey], is_high_vol) if hotkey in preds else 0.0
+                score = brier_skill_score(preds[hotkey], is_high_vol, baseline_prob=p_base) if hotkey in preds else 0.0
                 prev = self.rolling_score.get(hotkey, 0.0)
                 self.rolling_score[hotkey] = EMA_ALPHA * score + (1.0 - EMA_ALPHA) * prev
                 any_scored = True
                 log.info(
-                    "resolved round=%s %s sources=%s hk=%s high_vol=%s score=%.3f ema=%.5f",
+                    "resolved round=%s %s sources=%s hk=%s high_vol=%s p_base=%.3f score=%.3f ema=%.5f",
                     rid[:8],
                     asset,
                     sources,
                     hotkey[:8],
                     is_high_vol,
+                    p_base,
                     score,
                     self.rolling_score[hotkey],
                 )
