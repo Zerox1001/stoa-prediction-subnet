@@ -14,8 +14,9 @@ wallets/
 coldkey*
 hotkey*
 
-# Validator runtime state & logs
-validator_state.json
+# Validator runtime state, backups & logs
+validator_state*.json
+backups/
 logs/
 
 # OS / editor
