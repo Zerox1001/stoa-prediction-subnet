@@ -20,12 +20,14 @@ flowchart LR
   score = ((p_base - y)^2 - (prob_high_vol - y)^2) / 0.25
   weight_i = max(0.0, ema_i - 0.004)  # margin applied ONLY at weight-setting
   ```
-- **Anti-Gaming Properties (`EMA_ALPHA = 0.002`, `WEIGHT_MARGIN = 0.004`):**
+- **Anti-Gaming Properties (`EMA_ALPHA = 0.002`, `WEIGHT_MARGIN = 0.004`, `CLUSTER_EPS = 0.015`):**
   - Copying `p_base` earns exact **`0.0`** every round (`0.0%` weight).
   - Always outputting `0.50` scores negative (`-0.00659` OOS mean) vs. the causal baseline.
-  - Always outputting `0.0` or `1.0` without skill gets heavily penalized on misses (`0.0%` weight).
-  - Missing/invalid answers score `0.0` so dropouts decay instead of freezing old scores.
-  - Per-miner signed requests (`receiver_ss58`) prevent cross-miner replay.
+  - **UID 0 Burn:** When no non-owner miner exceeds `WEIGHT_MARGIN = 0.004`, 100% weight (`1.0`) is burned to the subnet owner UID (`0` on NetUID `794`) instead of paying noise.
+  - **Sybil Cluster Splitting:** Positive-weight miners whose rolling predictions (last 50 rounds, ≥10 overlap) match within `CLUSTER_EPS = 0.015` MAD share one cluster credit (`raw_i / |cluster|`). On untouched Period 3 (2 independent skilled models + 10 jittered copies of Model A), cluster splitting cuts `Model A + 10 copies` from **`75.7% → 42.6%`** and restores independent `Model B` from **`18.6% → 48.6%`**.
+  - **Independent Auditability:** Every resolved round is appended to `public_rounds.jsonl`; `verify.py` independently recomputes outcomes, `p_base`, and scores from public exchange candles, and `report.py` summarizes skill vs. baseline with sample size `n`.
+  - **Consumer API (`GET /forecast`, `GET /health`):** Validator serves the live skill-weighted, Sybil-deduplicated ensemble `P(high_vol)` on `--api-port 8090` for DeFi LP / dynamic-fee consumers.
+  - Missing/invalid answers score `0.0` so dropouts decay; per-miner signed requests (`receiver_ss58`) prevent cross-miner replay; miners auto-refresh trusted validator hotkeys from the metagraph every 15 minutes.
 - **Strict 3-Period Backtest (Binance public 1h klines, 4,600 bars × 3 assets ≈ 6.3 months; 8,790 OOS rounds):**
   - Period 1 (`1,500h/asset`): fit causal 5-feature logistic regression.
   - Period 2 (`4,395` rounds): select `WEIGHT_MARGIN = 0.004` (lowest random-miner weight at 0% zero-weight).
@@ -35,17 +37,17 @@ flowchart LR
 
 ## Live Testnet Status (NetUID `794`)
 - **Chain deployment:** Registered on Bittensor Testnet (`--network test`) at block `8746453`, subnet started, UID 0 validator (`5DtTrn5h...`) holds `validator_permit=True`.
-- **Two local miners running on `main` (v2 baseline-relative rule, `--state-file validator_state_v2.json`):**
+  - **Two local miners running on `main` (v2 baseline-relative + UID 0 burn + Sybil dedup + `GET /forecast` on `:8090`, `--state-file validator_state_v2.json`):**
   - **UID 1 (`miner`, port `8091`):** 5-feature causal logistic regression miner (`5DetueuW...`).
   - **UID 2 (`camper`, port `8092`):** constant `0.50` camper miner (`5FBo1GUd...`).
-  - Both miners answer per-hotkey `bt.http_auth` signed requests (`preds=2`) and resolve hourly across `('binance', 'coinbase', 'kraken')`. The v2 rule is currently warming up toward `WEIGHT_MARGIN = 0.004` (~30 hours of rounds).
-- **Earlier on-chain weight proof (old v1 scoring rule):** On-chain timelocked commit-reveal weight submission **extrinsic `8750882-0007`** (`block_hash=0x51aebc2db50653dd6f9922dd6008b66fdb41b9f4d19a5bef83440ffc422286ed`, revealing `weights: {0: {1: 1.0}}` after 42 resolved rounds with 0 errors) was produced under the **earlier v1 rule** (0.5-relative Brier, `WEIGHT_MARGIN = 0.006`, single local miner), *not* the current v2 baseline-relative rule.
+  - Both miners answer per-hotkey `bt.http_auth` signed requests (`preds=2`), resolve hourly across `('binance', 'coinbase', 'kraken')`, log to `public_rounds.jsonl` (`verify.py`: `6/6` verified, `0` failures), and burn weight to UID `0` on-chain (`extrinsic 8754183-0006` revealed **`weights: {0: {0: 1.0}}`** at block `8754541`; `extrinsic 8754482-0007` committed at 20:00) until a miner clears `WEIGHT_MARGIN = 0.004`.
+- **Earlier on-chain weight proof (old v1 scoring rule):** On-chain timelocked commit-reveal weight submission **extrinsic `8750882-0007`** (`weights: {0: {1: 1.0}}` after 42 resolved rounds with 0 errors) came from the **earlier v1 rule** (0.5-relative Brier, `WEIGHT_MARGIN = 0.006`, single local miner), *not* the current v2 rule.
 
 ## Known Limitations
-- **One operator & local miners:** Validator and both miners run locally under one operator via `--miner-map` (0 published public axons on NetUID `794` so far; outside miners have not yet joined).
-- **Small live sample:** Live testnet rounds (42 under old v1; v2 just started) are far too small to prove statistical skill on their own; empirical skill evidence comes from the 6.3-month / 8,790-round historical backtest (plus 3 early v1 rounds expired when WSL2 suspended before an Ubuntu window was kept open).
-- **Warm-up time (~30 hours) & short-run noise:** At 3 rounds/hour (`EMA_ALPHA = 0.002`, `WEIGHT_MARGIN = 0.004`), weights need ~90 rounds (**~30 hours**) to appear for a `+0.024` skill miner; while all weights are zero, `validator.py` skips `bt.set_weights`. On untouched Period 3, `margin = 0.004` had `25.6%` zero-weight windows at `N = 500` (~7 days) and `12.5%` at `N = 2000`.
-- **Sybil copies are not solved:** Because each hotkey is scored independently, **10 near-identical copies (`±0.005` jitter) of the skilled miner take `82.5%` of total weight** on Period 3, diluting the original miner to `8.0%` (~1/11). Forecast-cluster deduplication is not yet implemented.
+- **One operator & local miners:** Validator and both miners run locally under one operator via `--miner-map` (`0` public axons published on NetUID `794` so far; VPS deployment guide is in `OUTREACH_AND_VPS_GUIDE.md`).
+- **Small live sample:** Live testnet rounds (42 under old v1; v2 warming up) are far too small to prove statistical skill on their own; empirical skill evidence comes from the 6.3-month / 8,790-round historical backtest (plus 3 early v1 rounds expired when WSL2 suspended).
+- **Warm-up time (~30 hours) & short-run noise:** At 3 rounds/hour (`EMA_ALPHA = 0.002`, `WEIGHT_MARGIN = 0.004`), weights need ~90 rounds (**~30 hours**) to appear for a `+0.024` skill miner; while below margin, 100% weight burns to UID `0`. On untouched Period 3, `margin = 0.004` had `25.6%` zero-weight windows at `N = 500` and `12.5%` at `N = 2000`.
+- **Remaining Sybil edge case:** Prediction-similarity cluster splitting (`CLUSTER_EPS = 0.015`) prevents cloning a model from stealing emissions from *independent* models, but cannot stop an attacker who deliberately adds large random noise (`> 0.015` MAD, which degrades their own Brier score) or deploys multiple genuinely distinct models across hotkeys.
 
 ## Files
 - `template/scoring.py` — Shared volatility labeling, `causal_baseline_prob`, baseline-relative Brier skill score, 5-feature causal logistic regression, and margin weight calculation
