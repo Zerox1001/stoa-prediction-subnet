@@ -8,14 +8,17 @@ import pytest
 import bittensor as bt
 
 from template.scoring import (
+    CLUSTER_EPS,
     EMA_ALPHA,
     VOL_LOOKBACK_HOURS,
     WEIGHT_MARGIN,
     abs_log_return,
     brier_skill_score,
     causal_baseline_prob,
+    cluster_sizes,
     compute_abs_log_returns,
     compute_weights,
+    ensemble_forecast,
     extract_vol_features,
     fit_vol_logreg,
     predict_vol_prob,
@@ -210,3 +213,65 @@ def test_validator_burns_to_owner_uid_and_logs_verifiable_round(monkeypatch, tmp
     )
     txt = report_mod.format_report(summary)
     assert "n=1 rounds (<200)" in txt
+
+
+def test_sybil_cluster_splitting_blocks_clone_gain():
+    """Model A + 10 jittered copies must share 1 cluster credit against independent Model B."""
+    hks = ["owner", "model_A", "model_B"] + [f"copyA_{i}" for i in range(10)]
+    scores = {hk: 0.030 for hk in hks}
+    scores["owner"] = 0.0
+
+    # 20 shared rounds: model_A and 10 copies differ by <=0.004; model_B differs by ~0.12
+    pred_hist = {"model_A": {}, "model_B": {}}
+    for i in range(10):
+        pred_hist[f"copyA_{i}"] = {}
+    for r in range(20):
+        rid = f"r{r}"
+        pA = 0.65 if r % 2 == 0 else 0.35
+        pB = 0.53 if r % 2 == 0 else 0.47
+        pred_hist["model_A"][rid] = pA
+        pred_hist["model_B"][rid] = pB
+        for i in range(10):
+            pred_hist[f"copyA_{i}"][rid] = pA + ((i - 5) * 0.0005)
+
+    sizes = cluster_sizes(pred_hist, hks[1:], eps=CLUSTER_EPS, min_overlap=10)
+    assert sizes["model_A"] == 11
+    assert sizes["model_B"] == 1
+
+    w = dict(zip(hks, compute_weights(scores, hks, margin=WEIGHT_MARGIN, burn_hotkey="owner", pred_history=pred_hist)))
+    cluster_A_total = w["model_A"] + sum(w[f"copyA_{i}"] for i in range(10))
+    assert cluster_A_total == pytest.approx(0.5, abs=1e-4)
+    assert w["model_B"] == pytest.approx(0.5, abs=1e-4)
+    assert w["owner"] == 0.0
+
+
+def test_consumer_forecast_api_and_ensemble():
+    from fastapi.testclient import TestClient
+
+    ens = ensemble_forecast(
+        predictions={"m1": 0.70, "m2": 0.40},
+        rolling_scores={"owner": 0.0, "m1": 0.030, "m2": 0.001},
+        hotkeys=["owner", "m1", "m2"],
+        margin=WEIGHT_MARGIN,
+        burn_hotkey="owner",
+    )
+    assert ens["mode"] == "skill_weighted"
+    assert ens["ensemble_prob_high_vol"] == 0.7
+    assert ens["weighted_miners"] == 1
+
+    v = PredictionValidator.__new__(PredictionValidator)
+    v.wallet = SimpleNamespace(hotkey=SimpleNamespace(ss58_address="hk_owner"))
+    v.netuid = 794
+    v.network = "test"
+    v.pending = {}
+    v.rolling_score = {"m1": 0.030}
+    v.latest_forecasts = {"BTCUSDT": {"round_id": "abc", "hour_start_ts": 1000, "resolve_at": 4600, **ens}}
+
+    client = TestClient(v.build_consumer_app())
+    r_h = client.get("/health")
+    assert r_h.status_code == 200 and r_h.json()["netuid"] == 794
+    r_f = client.get("/forecast")
+    assert r_f.status_code == 200
+    body = r_f.json()
+    assert body["forecasts"]["BTCUSDT"]["ensemble_prob_high_vol"] == 0.7
+    assert body["forecasts"]["BTCUSDT"]["mode"] == "skill_weighted"

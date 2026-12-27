@@ -9,6 +9,8 @@ Used alongside the logistic-regression miner to demonstrate that zero-effort
 import argparse
 import logging
 import os
+import threading
+import time
 import uvicorn
 import bittensor as bt
 from fastapi import FastAPI, HTTPException, Request
@@ -95,6 +97,23 @@ def main():
             trusted.setdefault(hk, bt.CRYPTO_SR25519)
     if trusted:
         bt.http_auth.configure_verifier(STATE["hotkey_ss58"], trusted_sender_schemes=trusted)
+    if args.netuid is not None:
+        def _refresh():
+            sub_r = bt.Subtensor(network=args.network)
+            while True:
+                time.sleep(900)
+                try:
+                    mg_r = sub_r.read("metagraph", netuid=args.netuid)
+                    hks_r = set(mg_r.get("hotkeys", []))
+                    STATE["allowed_hotkeys"] = hks_r
+                    tr = {hk: bt.CRYPTO_SR25519 for hk in args.trusted_validator}
+                    for hk in hks_r:
+                        tr.setdefault(hk, bt.CRYPTO_SR25519)
+                    if tr and STATE["hotkey_ss58"]:
+                        bt.http_auth.configure_verifier(STATE["hotkey_ss58"], trusted_sender_schemes=tr)
+                except Exception as e:
+                    log.warning("metagraph refresh failed: %s", e)
+        threading.Thread(target=_refresh, daemon=True).start()
 
     log.info("Starting camper miner hotkey=%s on %s:%d (trusted=%d)", STATE["hotkey_ss58"], args.host, args.port, len(trusted))
     uvicorn.run(app, host=args.host, port=args.port)

@@ -12,6 +12,9 @@ import numpy as np
 EMA_ALPHA = 0.002
 WEIGHT_MARGIN = 0.004
 VOL_LOOKBACK_HOURS = 168
+CLUSTER_EPS = 0.015
+CLUSTER_MIN_OVERLAP = 10
+CLUSTER_WINDOW = 50
 
 
 def causal_baseline_prob(
@@ -168,17 +171,68 @@ def predict_vol_prob(
     return max(0.05, min(0.95, p))
 
 
+def cluster_sizes(
+    pred_history: Mapping[str, Mapping[str, float]],
+    hotkeys: Sequence[str],
+    eps: float = CLUSTER_EPS,
+    min_overlap: int = CLUSTER_MIN_OVERLAP,
+) -> dict[str, int]:
+    """
+    Group hotkeys whose rolling predictions match within `eps` mean absolute
+    difference over at least `min_overlap` shared round IDs.
+    Returns `{hotkey: cluster_size}` via connected components (Union-Find).
+    """
+    hks = list(hotkeys)
+    parent = {hk: hk for hk in hks}
+
+    def find(x: str) -> str:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    for i in range(len(hks)):
+        a = hks[i]
+        hist_a = pred_history.get(a)
+        if not hist_a:
+            continue
+        for j in range(i + 1, len(hks)):
+            b = hks[j]
+            hist_b = pred_history.get(b)
+            if not hist_b:
+                continue
+            shared = hist_a.keys() & hist_b.keys()
+            if len(shared) < min_overlap:
+                continue
+            mad = sum(abs(float(hist_a[r]) - float(hist_b[r])) for r in shared) / len(shared)
+            if mad <= eps:
+                ra, rb = find(a), find(b)
+                if ra != rb:
+                    parent[rb] = ra
+
+    counts: dict[str, int] = {}
+    for hk in hks:
+        root = find(hk)
+        counts[root] = counts.get(root, 0) + 1
+    return {hk: counts[find(hk)] for hk in hks}
+
+
 def compute_weights(
     rolling_scores: Mapping[str, float],
     hotkeys: Sequence[str],
     margin: float = WEIGHT_MARGIN,
     burn_hotkey: Optional[str] = None,
+    pred_history: Optional[Mapping[str, Mapping[str, float]]] = None,
+    cluster_eps: float = CLUSTER_EPS,
+    min_overlap: int = CLUSTER_MIN_OVERLAP,
 ) -> list[float]:
     """
     Convert long-run EMA scores to normalized weights via `max(0.0, ema - margin)`.
 
     - If `burn_hotkey` is provided, it is excluded from miner competition.
-    - When at least one miner exceeds `margin`, weights are normalized across those miners.
+    - If `pred_history` is provided, positive-weight miners whose rolling forecasts
+      are within `cluster_eps` MAD share one cluster credit (`raw_i / |cluster|`),
+      so Sybil cloning a model gains zero extra total emissions against independent models.
     - When no miner exceeds `margin` and `burn_hotkey` is in `hotkeys`, 100% weight (1.0)
       is assigned to `burn_hotkey` (the subnet burn/owner UID).
     """
@@ -188,9 +242,63 @@ def compute_weights(
         else max(0.0, float(rolling_scores.get(hk, 0.0)) - margin)
         for hk in hotkeys
     ]
+    if pred_history is not None:
+        positive_hks = [hk for hk, w in zip(hotkeys, raw) if w > 0.0]
+        if len(positive_hks) > 1:
+            sizes = cluster_sizes(pred_history, positive_hks, eps=cluster_eps, min_overlap=min_overlap)
+            raw = [w / sizes[hk] if (w > 0.0 and hk in sizes) else w for hk, w in zip(hotkeys, raw)]
+
     total = sum(raw)
     if total > 0.0:
         return [w / total for w in raw]
     if burn_hotkey is not None and burn_hotkey in hotkeys:
         return [1.0 if hk == burn_hotkey else 0.0 for hk in hotkeys]
     return [0.0 for _ in hotkeys]
+
+
+def ensemble_forecast(
+    predictions: Mapping[str, float],
+    rolling_scores: Mapping[str, float],
+    hotkeys: Sequence[str],
+    margin: float = WEIGHT_MARGIN,
+    burn_hotkey: Optional[str] = None,
+    pred_history: Optional[Mapping[str, Mapping[str, float]]] = None,
+) -> dict:
+    """
+    Compute the consumer-facing skill-weighted (and Sybil-deduplicated)
+    next-hour P(high_vol) ensemble from miner predictions.
+    """
+    weights = compute_weights(
+        rolling_scores,
+        hotkeys,
+        margin=margin,
+        burn_hotkey=burn_hotkey,
+        pred_history=pred_history,
+    )
+    weighted_sum = 0.0
+    weight_used = 0.0
+    active_miners = 0
+    for hk, w in zip(hotkeys, weights):
+        if burn_hotkey is not None and hk == burn_hotkey:
+            continue
+        if w > 0.0 and hk in predictions:
+            weighted_sum += w * float(predictions[hk])
+            weight_used += w
+            active_miners += 1
+
+    if weight_used > 0.0:
+        return {
+            "ensemble_prob_high_vol": round(weighted_sum / weight_used, 4),
+            "mode": "skill_weighted",
+            "weighted_miners": active_miners,
+            "total_responded": len(predictions),
+        }
+
+    # During warm-up (burning to UID 0), expose unweighted median for transparency
+    vals = [float(v) for hk, v in predictions.items() if hk != burn_hotkey]
+    return {
+        "ensemble_prob_high_vol": round(float(statistics.median(vals)), 4) if vals else None,
+        "mode": "warmup_unweighted_median",
+        "weighted_miners": 0,
+        "total_responded": len(vals),
+    }

@@ -28,10 +28,13 @@ import time
 import uuid
 import httpx
 import requests
+import uvicorn
 import bittensor as bt
+from fastapi import FastAPI
 
 from template.protocol import PredictionRequest
 from template.scoring import (
+    CLUSTER_WINDOW,
     EMA_ALPHA,
     VOL_LOOKBACK_HOURS,
     WEIGHT_MARGIN,
@@ -39,6 +42,7 @@ from template.scoring import (
     causal_baseline_prob,
     compute_abs_log_returns,
     compute_weights,
+    ensemble_forecast,
     sanitize_prob,
     volatility_label,
 )
@@ -198,6 +202,7 @@ class PredictionValidator:
         miner_urls: dict[str, str] | None = None,
         state_file: str = STATE_FILE,
         rounds_log: str = ROUNDS_LOG_FILE,
+        api_port: int = 8090,
     ):
         self.wallet = wallet
         self.netuid = netuid
@@ -206,10 +211,13 @@ class PredictionValidator:
         self.miner_urls = dict(miner_urls or {})
         self.state_file = state_file
         self.rounds_log = rounds_log
+        self.api_port = api_port
         self.subtensor = bt.Subtensor(network=network)
         self.pending = {}
         self.rolling_score = {}
+        self.pred_history = {}     # hotkey -> {round_id: prob_high_vol} (last CLUSTER_WINDOW rounds)
         self.last_round_hour = {}  # asset -> hour_start_ts already issued
+        self.latest_forecasts = {} # asset -> latest consumer forecast snapshot
         self.asset_idx = 0
         self._load_state()
 
@@ -223,6 +231,10 @@ class PredictionValidator:
             self.rolling_score = {k: float(v) for k, v in data.get("rolling_score", {}).items()}
             self.pending = data.get("pending", {})
             self.last_round_hour = {k: int(v) for k, v in data.get("last_round_hour", {}).items()}
+            self.pred_history = {
+                hk: {rid: float(p) for rid, p in hist.items()}
+                for hk, hist in data.get("pred_history", {}).items()
+            }
         except Exception as e:
             log.warning("failed to load %s: %s", path, e)
 
@@ -235,12 +247,40 @@ class PredictionValidator:
                         "rolling_score": self.rolling_score,
                         "pending": self.pending,
                         "last_round_hour": self.last_round_hour,
+                        "pred_history": getattr(self, "pred_history", {}),
                     },
                     f,
                     indent=2,
                 )
         except Exception as e:
             log.warning("failed to save %s: %s", path, e)
+
+    def build_consumer_app(self) -> FastAPI:
+        """Read-only HTTP API exposing the live ensemble volatility forecast for DeFi LPs."""
+        api = FastAPI(title="Stoa Volatility Subnet Consumer API")
+
+        @api.get("/health")
+        async def health():
+            return {
+                "status": "ok",
+                "netuid": self.netuid,
+                "network": self.network,
+                "validator_hotkey": self.wallet.hotkey.ss58_address,
+                "pending_rounds": len(self.pending),
+                "tracked_hotkeys": len(self.rolling_score),
+            }
+
+        @api.get("/forecast")
+        async def forecast():
+            return {
+                "netuid": self.netuid,
+                "network": self.network,
+                "ema_alpha": EMA_ALPHA,
+                "weight_margin": WEIGHT_MARGIN,
+                "forecasts": getattr(self, "latest_forecasts", {}),
+            }
+
+        return api
 
     def _append_public_round(self, record: dict):
         path = getattr(self, "rounds_log", ROUNDS_LOG_FILE)
@@ -293,7 +333,7 @@ class PredictionValidator:
         )
         body = req.model_dump_json().encode("utf-8")
 
-        neurons = read_metagraph_neurons(self.subtensor, self.netuid)
+        neurons, owner_hk = read_metagraph_snapshot(self.subtensor, self.netuid)
         active_hks = [n["hotkey"] for n in neurons]
         preds = {}
 
@@ -314,6 +354,23 @@ class PredictionValidator:
                     preds[hk] = p
                 except Exception as e:
                     log.debug("miner %s skipped: %s", hk[:8], e)
+
+        ens = ensemble_forecast(
+            preds,
+            self.rolling_score,
+            active_hks,
+            margin=WEIGHT_MARGIN,
+            burn_hotkey=owner_hk,
+            pred_history=getattr(self, "pred_history", None),
+        )
+        if not hasattr(self, "latest_forecasts"):
+            self.latest_forecasts = {}
+        self.latest_forecasts[asset] = {
+            "round_id": request_id,
+            "hour_start_ts": hour_start,
+            "resolve_at": resolve_at,
+            **ens,
+        }
 
         self.pending[request_id] = {
             "asset": asset,
@@ -368,11 +425,18 @@ class PredictionValidator:
             p_base = causal_baseline_prob(past_168)
             med_7d = float(statistics.median(past_168))
             preds = data["preds"]
+            if not hasattr(self, "pred_history"):
+                self.pred_history = {}
             round_scores = {}
             for hotkey in data.get("active_hks", list(preds.keys())):
                 score = brier_skill_score(preds[hotkey], is_high_vol, baseline_prob=p_base) if hotkey in preds else 0.0
                 if hotkey in preds:
                     round_scores[hotkey] = round(score, 6)
+                    hist = self.pred_history.setdefault(hotkey, {})
+                    hist[rid] = round(float(preds[hotkey]), 6)
+                    if len(hist) > CLUSTER_WINDOW:
+                        oldest = next(iter(hist))
+                        del hist[oldest]
                 prev = self.rolling_score.get(hotkey, 0.0)
                 self.rolling_score[hotkey] = EMA_ALPHA * score + (1.0 - EMA_ALPHA) * prev
                 any_scored = True
@@ -412,11 +476,19 @@ class PredictionValidator:
         neurons, owner_hk = read_metagraph_snapshot(self.subtensor, self.netuid)
         active_hotkeys = {n["hotkey"] for n in neurons}
         self.rolling_score = {hk: s for hk, s in self.rolling_score.items() if hk in active_hotkeys}
+        if hasattr(self, "pred_history"):
+            self.pred_history = {hk: h for hk, h in self.pred_history.items() if hk in active_hotkeys}
         self._save_state()
 
         uids = [n["uid"] for n in neurons]
         hotkeys = [n["hotkey"] for n in neurons]
-        norm = compute_weights(self.rolling_score, hotkeys, margin=WEIGHT_MARGIN, burn_hotkey=owner_hk)
+        norm = compute_weights(
+            self.rolling_score,
+            hotkeys,
+            margin=WEIGHT_MARGIN,
+            burn_hotkey=owner_hk,
+            pred_history=getattr(self, "pred_history", None),
+        )
         if sum(norm) > 0:
             if owner_hk in hotkeys and norm[hotkeys.index(owner_hk)] == 1.0:
                 burn_uid = uids[hotkeys.index(owner_hk)]
@@ -439,19 +511,29 @@ class PredictionValidator:
 
     async def run(self):
         log.info(
-            "Starting validator netuid=%d network=%s hk=%s (EMA_ALPHA=%.3f, WEIGHT_MARGIN=%.3f)",
+            "Starting validator netuid=%d network=%s hk=%s (EMA_ALPHA=%.3f, WEIGHT_MARGIN=%.3f, api_port=%d)",
             self.netuid,
             self.network,
             self.wallet.hotkey.ss58_address,
             EMA_ALPHA,
             WEIGHT_MARGIN,
+            self.api_port,
         )
-        while True:
-            try:
-                await self.forward()
-            except Exception as e:
-                log.exception("validator loop error: %s", e)
-                await asyncio.sleep(5)
+        api_task = None
+        if self.api_port and self.api_port > 0:
+            cfg = uvicorn.Config(self.build_consumer_app(), host="0.0.0.0", port=self.api_port, log_level="warning")
+            server = uvicorn.Server(cfg)
+            api_task = asyncio.create_task(server.serve())
+        try:
+            while True:
+                try:
+                    await self.forward()
+                except Exception as e:
+                    log.exception("validator loop error: %s", e)
+                    await asyncio.sleep(5)
+        finally:
+            if api_task is not None:
+                api_task.cancel()
 
 
 def parse_miner_map(entries: list[str]) -> dict[str, str]:
@@ -481,6 +563,7 @@ def main():
     )
     parser.add_argument("--state-file", default=STATE_FILE)
     parser.add_argument("--rounds-log", default=ROUNDS_LOG_FILE)
+    parser.add_argument("--api-port", type=int, default=8090, help="Consumer /forecast API port (0 to disable)")
     args = parser.parse_args()
 
     wallet = bt.Wallet(name=args.wallet, hotkey=args.hotkey, path=args.wallet_path)
@@ -492,6 +575,7 @@ def main():
         miner_urls=parse_miner_map(args.miner_map),
         state_file=args.state_file,
         rounds_log=args.rounds_log,
+        api_port=args.api_port,
     )
     asyncio.run(validator.run())
 

@@ -9,6 +9,7 @@ Incoming POST /predict requests are authenticated with `bt.http_auth.verify`.
 import argparse
 import logging
 import os
+import threading
 import time
 import requests
 import uvicorn
@@ -128,6 +129,29 @@ async def predict(request: Request):
     return PredictionResponse(request_id=req.request_id, prob_high_vol=prob_high_vol)
 
 
+def _start_metagraph_refresher(netuid: int, network: str, static_trusted: list[str], interval_s: int = 900):
+    """Periodically refresh trusted validator hotkeys from on-chain metagraph so new validators are accepted."""
+    def _loop():
+        sub = bt.Subtensor(network=network)
+        while True:
+            time.sleep(interval_s)
+            try:
+                mg = sub.read("metagraph", netuid=netuid)
+                hks = set(mg.get("hotkeys", []))
+                STATE["allowed_hotkeys"] = hks
+                trusted = {hk: bt.CRYPTO_SR25519 for hk in static_trusted}
+                for hk in hks:
+                    trusted.setdefault(hk, bt.CRYPTO_SR25519)
+                if trusted and STATE["hotkey_ss58"]:
+                    bt.http_auth.configure_verifier(STATE["hotkey_ss58"], trusted_sender_schemes=trusted)
+                    log.info("Refreshed metagraph verifier (%d trusted hotkeys)", len(trusted))
+            except Exception as e:
+                log.warning("metagraph refresh failed: %s", e)
+
+    t = threading.Thread(target=_loop, daemon=True)
+    t.start()
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--wallet", default="owner")
@@ -162,6 +186,8 @@ def main():
             log.info("ServeAxon published %s:%d -> %s", args.external_ip, args.port, res)
     if trusted:
         bt.http_auth.configure_verifier(STATE["hotkey_ss58"], trusted_sender_schemes=trusted)
+    if args.netuid is not None:
+        _start_metagraph_refresher(args.netuid, args.network, args.trusted_validator)
 
     log.info("Starting miner hotkey=%s on %s:%d (trusted=%d)", STATE["hotkey_ss58"], args.host, args.port, len(trusted))
     uvicorn.run(app, host=args.host, port=args.port)
