@@ -179,11 +179,21 @@ def next_full_hour_ts(now: float) -> int:
 
 class PredictionValidator:
 
-    def __init__(self, wallet: bt.Wallet, netuid: int, network: str = "test", miner_url: str | None = None):
+    def __init__(
+        self,
+        wallet: bt.Wallet,
+        netuid: int,
+        network: str = "test",
+        miner_url: str | None = None,
+        miner_urls: dict[str, str] | None = None,
+        state_file: str = STATE_FILE,
+    ):
         self.wallet = wallet
         self.netuid = netuid
         self.network = network
         self.miner_url = miner_url
+        self.miner_urls = dict(miner_urls or {})
+        self.state_file = state_file
         self.subtensor = bt.Subtensor(network=network)
         self.pending = {}
         self.rolling_score = {}
@@ -192,20 +202,22 @@ class PredictionValidator:
         self._load_state()
 
     def _load_state(self):
-        if not os.path.exists(STATE_FILE):
+        path = getattr(self, "state_file", STATE_FILE)
+        if not os.path.exists(path):
             return
         try:
-            with open(STATE_FILE, "r", encoding="utf-8") as f:
+            with open(path, "r", encoding="utf-8") as f:
                 data = json.load(f)
             self.rolling_score = {k: float(v) for k, v in data.get("rolling_score", {}).items()}
             self.pending = data.get("pending", {})
             self.last_round_hour = {k: int(v) for k, v in data.get("last_round_hour", {}).items()}
         except Exception as e:
-            log.warning("failed to load %s: %s", STATE_FILE, e)
+            log.warning("failed to load %s: %s", path, e)
 
     def _save_state(self):
+        path = getattr(self, "state_file", STATE_FILE)
         try:
-            with open(STATE_FILE, "w", encoding="utf-8") as f:
+            with open(path, "w", encoding="utf-8") as f:
                 json.dump(
                     {
                         "rolling_score": self.rolling_score,
@@ -216,7 +228,7 @@ class PredictionValidator:
                     indent=2,
                 )
         except Exception as e:
-            log.warning("failed to save %s: %s", STATE_FILE, e)
+            log.warning("failed to save %s: %s", path, e)
 
     def _next_due_asset(self, target_hour: int):
         """Return an asset that has not yet had a round issued for `target_hour`."""
@@ -265,18 +277,21 @@ class PredictionValidator:
 
         async with httpx.AsyncClient() as client:
             for n in neurons:
-                url = neuron_url(n["axon"], self.miner_url)
+                hk = n["hotkey"]
+                if hk == self.wallet.hotkey.ss58_address:
+                    continue
+                url = getattr(self, "miner_urls", {}).get(hk) or neuron_url(n["axon"], self.miner_url)
                 if not url:
                     continue
                 try:
-                    data = await self._query_miner(client, url, n["hotkey"], body)
+                    data = await self._query_miner(client, url, hk, body)
                     if data.get("request_id") != request_id:
-                        log.warning("miner %s returned mismatched request_id", n["hotkey"][:8])
+                        log.warning("miner %s returned mismatched request_id", hk[:8])
                         continue
                     p = sanitize_prob(data.get("prob_high_vol"))
-                    preds[n["hotkey"]] = p
+                    preds[hk] = p
                 except Exception as e:
-                    log.debug("miner %s skipped: %s", n["hotkey"][:8], e)
+                    log.debug("miner %s skipped: %s", hk[:8], e)
 
         self.pending[request_id] = {
             "asset": asset,
@@ -386,6 +401,17 @@ class PredictionValidator:
                 await asyncio.sleep(5)
 
 
+def parse_miner_map(entries: list[str]) -> dict[str, str]:
+    """Parse repeatable --miner-map HOTKEY=URL arguments into {hotkey: url}."""
+    mapping = {}
+    for item in entries:
+        if "=" not in item:
+            raise ValueError(f"Expected HOTKEY=URL in --miner-map, got: {item}")
+        hk, url = item.split("=", 1)
+        mapping[hk.strip()] = url.strip()
+    return mapping
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--wallet", default="owner")
@@ -393,7 +419,14 @@ def main():
     parser.add_argument("--wallet-path", default=os.path.expanduser("~/.bittensor/wallets"))
     parser.add_argument("--netuid", type=int, required=True)
     parser.add_argument("--network", default="test")
-    parser.add_argument("--miner-url", default="http://127.0.0.1:8091")
+    parser.add_argument("--miner-url", default=None, help="Optional single fallback miner URL")
+    parser.add_argument(
+        "--miner-map",
+        action="append",
+        default=[],
+        help="Map a specific local hotkey to its URL: HOTKEY=http://127.0.0.1:PORT (repeatable)",
+    )
+    parser.add_argument("--state-file", default=STATE_FILE)
     args = parser.parse_args()
 
     wallet = bt.Wallet(name=args.wallet, hotkey=args.hotkey, path=args.wallet_path)
@@ -402,6 +435,8 @@ def main():
         netuid=args.netuid,
         network=args.network,
         miner_url=args.miner_url,
+        miner_urls=parse_miner_map(args.miner_map),
+        state_file=args.state_file,
     )
     asyncio.run(validator.run())
 
