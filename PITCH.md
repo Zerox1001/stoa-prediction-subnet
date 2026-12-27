@@ -1,22 +1,26 @@
-# Pitch — Hourly Volatility-Regime Prediction Subnet
+# One-Page Pitch — Hourly Volatility-Regime Prediction Subnet (NetUID `794`)
 
-## One-Liner
-A Bittensor v11 subnet that rewards **honest, calibrated hourly volatility-regime forecasts** (`|log return| > 7-day median`) using a **baseline-relative unclipped Brier skill score** (`(baseline_brier - miner_brier) / 0.25`), `EMA_ALPHA = 0.002`, and `WEIGHT_MARGIN = 0.004`.
+## What It Is
+A Bittensor v11 (`bittensor==11.3.17`) subnet on **Testnet NetUID `794`** where miners submit calibrated hourly probabilities (`prob_high_vol ∈ [0, 1]`) that the next full UTC hour's absolute log return for `BTCUSDT`, `ETHUSDT`, or `SOLUSDT` will exceed the prior 7-day (168-hour) median. Miners are scored with an unclipped **baseline-relative Brier skill score** (`((p_base - y)^2 - (p - y)^2) / 0.25`) against a validator-computed causal baseline (`last_hour` + 7-day `hour_of_day`), using `EMA_ALPHA = 0.002` and `WEIGHT_MARGIN = 0.004`.
 
-## Why Volatility Regimes (vs. Existing Subnets)
-Existing forecasting subnets like **Synth (SN50)** and **Precog (SN55)** focus on price paths and directional price forecasts. Short-term price direction is near a 50/50 coin flip where luck easily swamps skill. **Volatility clustering** is structurally persistent across crypto markets and directly drives DeFi risk controls (dynamic DEX fees, liquidation buffers, options pricing, and funding-rate hedging).
+## First Customer Hypothesis (Still to Be Validated)
+- **Target first customer:** Active **DeFi concentrated-liquidity providers (LPs)** and automated LP vault / dynamic-fee hook builders on volatile BTC/ETH/SOL DEX pools. *(Hypothesis — we have zero paying users today and still need to interview 2–3 real LP operators to confirm willingness to pay.)*
+- **What they use today:** Static DEX fee tiers, manual price-range alerts, trailing realized-volatility charts, or automated liquidity vaults that rebalance *after* a volatility spike has already caused adverse selection / impermanent loss.
+- **What we would sell:** A simple HTTP/WebSocket API and webhook publishing the subnet's weight-averaged **next-hour high-volatility probability** `P(|r_{t+1}| > med_7d)` for BTC, ETH, and SOL (plus transparent per-miner Brier calibration logs) before each UTC hour starts—giving an LP vault or dynamic-fee hook an advance signal to widen ranges or raise fees ahead of turbulent hours.
 
-## Mechanism & Anti-Gaming
-- **Baseline-Relative Proper Scoring:** The validator computes a causal baseline from `last_hour` and 7-day `hour_of_day` (`causal_baseline_prob(past_168)`). Unclipped `score = ((p_base - y)^2 - (p - y)^2) / 0.25` assigns exact **`0.0`** to baseline copiers and negative scores to `0.50` campers and narrow random guessers. Margin `max(0, ema - 0.004)` is applied only at weight-setting.
-- **Strict 3-Period Real-Data Validation (8,790 OOS hourly rounds):** Fit on Period 1, selected `margin = 0.004` on Period 2, evaluated on untouched Period 3 (`N = 2000`): causal 5-feature logistic regression achieves **`+0.02421`** mean baseline-relative skill while `base_copier = 0.0%`, `const_05 = 0.2%`, and `20x {0.45, 0.55}` random miners drop to **`1.0%`** weight.
-- **Same-Exchange Close Consistency:** Both closes of every hourly return come from the same participating exchanges (Binance, Coinbase, Kraken).
-- **Bittensor v11 Native:** FastAPI miner + `httpx` validator + `bt.http_auth` per-miner signed requests (`receiver_ss58`) + `bt.ServeAxon` discovery.
-- **Honest Tradeoffs & Open Risks:**
-  - **~30 hours warm-up:** At 3 rounds/hour, reaching `WEIGHT_MARGIN = 0.004` takes ~90 rounds (~30 hours); while all weights are zero, the validator skips `bt.set_weights`.
-  - **More noise in short runs:** Narrower baseline-relative margins mean higher variance over short windows (`25.6%` zero-weight windows at 500 rounds and `12.5%` at 2,000 rounds on untouched Period 3).
-  - **Sybil copies are not solved:** 10 near-identical copies (`±0.005` jitter) of the skilled miner still take `82.5%` of total weight (diluting the original miner to `8.0%`). Forecast-cluster deduplication is the next planned upgrade.
+## How We Would Reach the First 3 Users
+1. **Direct builder outreach (no paid ads):** Contact 10–15 concentrated-LP operators and Uniswap v4 dynamic-fee hook / automated vault developers directly in public DeFi engineering Discords, Telegram groups, and GitHub repositories.
+2. **Zero-friction proof before charging:** Offer a free 30-day paper-trading webhook plus an offline replay script so an LP can measure whether acting on our signal reduces rebalancing churn or adverse selection on their own historical pool logs before paying anything.
+3. **Convert 3 design partners:** Use feedback from those first 3 testers to decide which horizons (1h vs 4h), assets, and delivery formats (webhook vs on-chain oracle) justify a paid subscription.
 
-## Go-to-Market
-1. **Testnet Proof:** Live on Testnet NetUID `794` (`bittensor==11.3.17`) scoring BTC/ETH/SOL hourly volatility regimes with verified on-chain timelocked commit-reveal weights (`extrinsic 8750882-0007`).
-2. **Risk Consumers:** Expose calibrated ensemble `P(high_vol)` feeds to DeFi hook/AMM fee controllers, perpetuals risk engines, and quant desks.
-3. **Expansion:** Add forecast-cluster Sybil deduplication, multi-horizon volatility regimes (1h / 4h / 24h), and on-chain liquidation-cascade probabilities.
+## What Keeps the Subnet Funded
+- **Today (Bootstrap):** Bittensor subnet emissions (alpha/TAO) incentivize competing miners to beat the validator's free causal baseline without gatekeeping.
+- **Long-term sustainability (unproven hypothesis):** Once validated with real LP/risk-desk users, charge monthly API/webhook subscriptions for the aggregated probability feed and direct a share of net revenue toward validator operations and subnet alpha buybacks. We do not claim existing revenue or invented market-size figures.
+
+## Verified Evidence & Honest Limitations
+- **Backtest evidence (source: Binance public 1h klines, 4,600 bars × 3 assets ≈ 6.3 months, 8,790 OOS rounds):** Fit 5-feature causal logreg on Period 1 (`1,500h/asset`), selected `WEIGHT_MARGIN = 0.004` on Period 2 (`4,395` rounds), tested on untouched Period 3 (`4,395` rounds). Full OOS mean skill: `skilled = +0.02421`, `base_copier = 0.00000`, `const_05 = -0.00659`, `rand = -0.01991`. On untouched Period 3 (`N = 2000`, `margin = 0.004`): `base_copier = 0.0%`, `const_05 = 0.2%`, `20x {0.45, 0.55}` random miners = `1.0%`.
+- **Live testnet proof (source: Bittensor Testnet NetUID `794`):** Subnet started (block `8746453`), UID 0 validator holds `validator_permit=True`, and **two local miners** (UID 1 5-feature logreg + UID 2 `0.50` camper) are live on `main` (`validator_state_v2.json`). Earlier on-chain timelocked commit-reveal weights (`extrinsic 8750882-0007`, `weights: {0: {1: 1.0}}`, 42 resolved rounds, 0 errors) came from the **previous v1 (0.5-relative, `margin=0.006`, 1-miner) scoring rule**; v2 weights are currently warming up.
+- **Limitations we state upfront:**
+  - **One operator & local miners:** Both miners run locally via `--miner-map` (`0` public axons published so far).
+  - **Small live sample & warm-up:** Live rounds are too few to prove skill on their own; v2 weights require **~30 hours** (~90 rounds at 3 rounds/hour) to appear and have higher short-run variance (`25.6%` zero-weight at 500 rounds, `12.5%` at 2,000 rounds on untouched Period 3).
+  - **Sybil copies are not solved:** 10 near-identical copies (`±0.005` jitter) of the skilled miner capture **`82.5%`** of total weight on Period 3 (diluting the original miner to `8.0%`). Forecast-cluster deduplication is the next planned engineering step.
