@@ -125,12 +125,47 @@ def _process_specs() -> list[tuple[str, list[str]]]:
     ]
 
 
+def _ensure_dependencies(env: dict[str, str]) -> None:
+    """Install requirements.txt into .local using /home/container/.tmp (avoids tiny /tmp tmpfs)."""
+    check = subprocess.run(
+        [sys.executable, "-c", "import bittensor, fastapi, uvicorn, httpx, numpy, requests"],
+        env=env,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    if check.returncode == 0:
+        return
+
+    tmp_dir = BASE_DIR / ".tmp"
+    tmp_dir.mkdir(exist_ok=True)
+    pip_env = env.copy()
+    pip_env["TMPDIR"] = str(tmp_dir)
+    pip_env["TEMP"] = str(tmp_dir)
+    pip_env["TMP"] = str(tmp_dir)
+    pip_env["PIP_CACHE_DIR"] = str(tmp_dir / "pip-cache")
+    print("[run_altare] Installing requirements.txt into .local (TMPDIR=/home/container/.tmp)...", flush=True)
+    res = subprocess.run(
+        [
+            sys.executable, "-m", "pip", "install",
+            "--no-cache-dir",
+            "--prefix", str(BASE_DIR / ".local"),
+            "-r", str(BASE_DIR / "requirements.txt"),
+        ],
+        env=pip_env,
+    )
+    if res.returncode != 0:
+        raise RuntimeError(f"pip install failed with exit code {res.returncode}")
+
+
 def main() -> int:
     os.chdir(BASE_DIR)
     (BASE_DIR / "logs").mkdir(exist_ok=True)
     if not _check_hotkeys():
         return 1
 
+    env = _build_env()
+    _ensure_dependencies(env)
+    # Refresh PYTHONPATH in case .local/lib/pythonX.Y/site-packages was just created.
     env = _build_env()
     specs = _process_specs()
     procs: dict[str, subprocess.Popen] = {}
