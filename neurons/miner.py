@@ -41,12 +41,11 @@ STATE = {
 }
 
 
-def fetch_closed_hourly_closes(asset: str, before_ts: float, limit: int = TRAIN_BARS) -> list[float]:
-    """
-    Fetch closed 1h candles strictly prior to `before_ts` (no future data).
-    Each Binance kline has open_time=x[0] (ms) and close_time=x[6] (ms).
-    We keep only candles whose close_time < before_ts * 1000.
-    """
+KRAKEN_PAIRS = {"BTCUSDT": "XBTUSD", "ETHUSDT": "ETHUSD", "SOLUSDT": "SOLUSD"}
+COINBASE_PAIRS = {"BTCUSDT": "BTC-USD", "ETHUSDT": "ETH-USD", "SOLUSDT": "SOL-USD"}
+
+
+def _fetch_binance_closes(asset: str, before_ts: float, limit: int) -> list[float]:
     end_ms = int(before_ts * 1000) - 1
     r = requests.get(
         "https://api.binance.com/api/v3/klines",
@@ -57,6 +56,71 @@ def fetch_closed_hourly_closes(asset: str, before_ts: float, limit: int = TRAIN_
     klines = r.json()
     cutoff_ms = int(before_ts * 1000)
     return [float(k[4]) for k in klines if int(k[6]) < cutoff_ms]
+
+
+def _fetch_kraken_closes(asset: str, before_ts: float, limit: int) -> list[float]:
+    pair = KRAKEN_PAIRS[asset]
+    since = int(before_ts) - max(limit, 200) * 3600
+    r = requests.get(
+        "https://api.kraken.com/0/public/OHLC",
+        params={"pair": pair, "interval": 60, "since": since},
+        timeout=10,
+    )
+    r.raise_for_status()
+    data = r.json()
+    if data.get("error"):
+        raise RuntimeError(f"Kraken error: {data['error']}")
+    result = data["result"]
+    candles = next(v for k, v in result.items() if k != "last")
+    # Kraken OHLC row: [time_sec, open, high, low, close, vwap, volume, count]
+    closes = [float(c[4]) for c in candles if int(c[0]) + 3600 <= int(before_ts)]
+    return closes[-limit:]
+
+
+def _fetch_coinbase_closes(asset: str, before_ts: float, limit: int) -> list[float]:
+    pair = COINBASE_PAIRS[asset]
+    rows: dict[int, float] = {}
+    end_ts = int(before_ts)
+    pages = max(1, (limit + 299) // 300)
+    for _ in range(min(pages, 4)):
+        start_ts = end_ts - 300 * 3600
+        r = requests.get(
+            f"https://api.exchange.coinbase.com/products/{pair}/candles",
+            params={"granularity": 3600, "start": start_ts, "end": end_ts},
+            timeout=10,
+        )
+        r.raise_for_status()
+        for c in r.json():
+            open_ts = int(c[0])
+            if open_ts + 3600 <= int(before_ts):
+                rows[open_ts] = float(c[4])
+        end_ts = start_ts
+        if len(rows) >= limit:
+            break
+    ordered = [rows[t] for t in sorted(rows)]
+    return ordered[-limit:]
+
+
+def fetch_closed_hourly_closes(asset: str, before_ts: float, limit: int = TRAIN_BARS) -> list[float]:
+    """
+    Fetch closed 1h candles strictly prior to `before_ts` (no future data).
+    Tries Binance first, then falls back to Kraken and Coinbase (works from US IPs).
+    """
+    last_err: Exception | None = None
+    for name, fn in (
+        ("binance", _fetch_binance_closes),
+        ("kraken", _fetch_kraken_closes),
+        ("coinbase", _fetch_coinbase_closes),
+    ):
+        try:
+            closes = fn(asset, before_ts, limit)
+            if len(closes) >= VOL_LOOKBACK_HOURS + 1:
+                return closes
+            raise RuntimeError(f"{name} returned only {len(closes)} closed bars")
+        except Exception as e:
+            last_err = e
+            log.warning("[miner] %s fetch failed for %s: %s", name, asset, e)
+    raise RuntimeError(f"All candle sources failed for {asset}: {last_err}")
 
 
 def forecast_high_vol(asset: str, hour_start_ts: float) -> float:
