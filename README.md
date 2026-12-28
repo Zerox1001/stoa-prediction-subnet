@@ -40,11 +40,12 @@ flowchart LR
 
 ## Live Testnet Status (NetUID `794`)
 - **Chain deployment:** Registered on Bittensor Testnet (`--network test`) at block `8746453`, subnet started, UID 0 validator (`5DtTrn5h...`) holds `validator_permit=True`.
-  - **Two local miners running on `main` (v2 baseline-relative + UID 0 burn + Sybil dedup + `GET /forecast` on `:8090`, `--state-file validator_state_v2.json`):**
+- **Two local miners running on `main` (v3 dual-EMA camper guard + UID 0 burn + Sybil dedup + `GET /forecast` on `:8090`, `--state-file validator_state_v3.json`, started via `start.sh`):**
   - **UID 1 (`miner`, port `8091`):** 5-feature causal logistic regression miner (`5DetueuW...`).
   - **UID 2 (`camper`, port `8092`):** constant `0.50` camper miner (`5FBo1GUd...`).
-  - Both miners answer per-hotkey `bt.http_auth` signed requests (`preds=2`), resolve hourly across `('binance', 'coinbase', 'kraken')`, log to `public_rounds.jsonl` (`verify.py`: `6/6` verified, `0` failures), and burn weight to UID `0` on-chain (`extrinsic 8754183-0006` revealed **`weights: {0: {0: 1.0}}`** at block `8754541`; `extrinsic 8754482-0007` committed at 20:00) until a miner clears `WEIGHT_MARGIN = 0.004`.
-- **Earlier on-chain weight proof (old v1 scoring rule):** On-chain timelocked commit-reveal weight submission **extrinsic `8750882-0007`** (`weights: {0: {1: 1.0}}` after 42 resolved rounds with 0 errors) came from the **earlier v1 rule** (0.5-relative Brier, `WEIGHT_MARGIN = 0.006`, single local miner), *not* the current v2 rule.
+  - Both miners answer per-hotkey `bt.http_auth` signed requests (`preds=2`), resolve hourly across `('binance', 'coinbase', 'kraken')`, log to `public_rounds.jsonl`, and burn weight to UID `0` on-chain until a miner clears `WEIGHT_MARGIN = 0.004` on **both** `ema_base` and `ema_05`.
+- **Camper Incident & Dual-EMA Fix (2026-12-28):** Under the single-EMA baseline-relative v2 rule, when the validator's causal baseline had a bad overnight streak (`Base Brier ~0.271–0.274 > 0.250`), the constant-`0.50` camper (`5FBo1GUd`, UID 2) exceeded `WEIGHT_MARGIN = 0.004` **9 times** in `logs/validator.log` (peaking at `ema = +0.00546`), received on-chain weight submissions at `03:00` and `07:00` (`block_hash=0xf77eea9c4f1501cef353bf3543a54e443e819b640fddb3f7`), and briefly set `GET /forecast` on `BTCUSDT` to `0.5` (`mode="skill_weighted", weighted_miners=1`) before dropping back below `0.004` at `08:00`/`09:00` (returning weights to UID `0` burn). Switching to the **v3 dual-EMA rule** (`min(ema_base, ema_05) > 0.004`) permanently closes this loophole because a constant-`0.50` camper has `score_05 == 0.0` every round.
+- **Earlier on-chain weight proof (old v1 scoring rule):** On-chain timelocked commit-reveal weight submission **extrinsic `8750882-0007`** (`weights: {0: {1: 1.0}}` after 42 resolved rounds with 0 errors) came from the **earlier v1 rule** (0.5-relative Brier, `WEIGHT_MARGIN = 0.006`, single local miner), *not* the current v3 rule.
 
 ## Known Limitations
 - **One operator & local miners:** Validator and both miners run locally under one operator via `--miner-map` (`0` public axons published on NetUID `794` so far; VPS deployment guide is in `OUTREACH_AND_VPS_GUIDE.md`).
@@ -59,8 +60,8 @@ flowchart LR
 - `neurons/miner.py` — Bittensor v11 FastAPI miner using 5-feature causal logistic regression, `bt.http_auth.verify`, and `bt.ServeAxon`
 - `neurons/camper_miner.py` — Constant `0.50` camper miner for live adversarial comparison
 - `simulate_local.py` — Standalone 2,000-round baseline-relative harness (with baseline copier & 10× Sybil copies)
-- `tests/test_scoring.py` — Unit tests (`10/10` passing) importing real code from `template.scoring` and `neurons.validator`
-- `PITCH.md`, `SETUP_COMMANDS.md`, `SUBMISSION_GUIDE.md`, `watch_slot.py`
+- `tests/test_scoring.py` — Unit tests (`13/13` passing) importing real code from `template.scoring` and `neurons.validator`
+- `start.sh`, `verify.py`, `report.py`, `rebuild_v3_state.py`, `PITCH.md`, `SETUP_COMMANDS.md`, `SUBMISSION_GUIDE.md`, `watch_slot.py`
 
 ## Quick Local Check
 ```bash
