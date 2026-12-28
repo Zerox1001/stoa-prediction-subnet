@@ -225,23 +225,31 @@ def compute_weights(
     pred_history: Optional[Mapping[str, Mapping[str, float]]] = None,
     cluster_eps: float = CLUSTER_EPS,
     min_overlap: int = CLUSTER_MIN_OVERLAP,
+    rolling_scores_05: Optional[Mapping[str, float]] = None,
 ) -> list[float]:
     """
-    Convert long-run EMA scores to normalized weights via `max(0.0, ema - margin)`.
+    Convert long-run EMA scores to normalized weights via `max(0.0, eff_ema - margin)`.
 
+    - Dual-EMA guard: when `rolling_scores_05` is provided, a miner qualifies ONLY if
+      BOTH its baseline-relative EMA (`rolling_scores`) AND its 0.5-relative EMA
+      (`rolling_scores_05`) exceed `margin`; its effective score is `min(ema_base, ema_05)`.
+      This permanently blocks a constant-0.50 camper (`ema_05 == 0.0`) from earning weight
+      even when the validator baseline has a bad streak.
     - If `burn_hotkey` is provided, it is excluded from miner competition.
     - If `pred_history` is provided, positive-weight miners whose rolling forecasts
-      are within `cluster_eps` MAD share one cluster credit (`raw_i / |cluster|`),
-      so Sybil cloning a model gains zero extra total emissions against independent models.
-    - When no miner exceeds `margin` and `burn_hotkey` is in `hotkeys`, 100% weight (1.0)
+      are within `cluster_eps` MAD share one cluster credit (`raw_i / |cluster|`).
+    - When no miner qualifies and `burn_hotkey` is in `hotkeys`, 100% weight (1.0)
       is assigned to `burn_hotkey` (the subnet burn/owner UID).
     """
-    raw = [
-        0.0
-        if (burn_hotkey is not None and hk == burn_hotkey)
-        else max(0.0, float(rolling_scores.get(hk, 0.0)) - margin)
-        for hk in hotkeys
-    ]
+    raw = []
+    for hk in hotkeys:
+        if burn_hotkey is not None and hk == burn_hotkey:
+            raw.append(0.0)
+            continue
+        ema_base = float(rolling_scores.get(hk, 0.0))
+        eff = min(ema_base, float(rolling_scores_05.get(hk, 0.0))) if rolling_scores_05 is not None else ema_base
+        raw.append(max(0.0, eff - margin))
+
     if pred_history is not None:
         positive_hks = [hk for hk, w in zip(hotkeys, raw) if w > 0.0]
         if len(positive_hks) > 1:
@@ -263,10 +271,14 @@ def ensemble_forecast(
     margin: float = WEIGHT_MARGIN,
     burn_hotkey: Optional[str] = None,
     pred_history: Optional[Mapping[str, Mapping[str, float]]] = None,
+    rolling_scores_05: Optional[Mapping[str, float]] = None,
+    baseline_prob: Optional[float] = None,
 ) -> dict:
     """
-    Compute the consumer-facing skill-weighted (and Sybil-deduplicated)
+    Compute the consumer-facing skill-weighted (dual-EMA + Sybil-deduplicated)
     next-hour P(high_vol) ensemble from miner predictions.
+    If nobody qualifies above `margin` on both EMAs, returns `baseline_prob`
+    with `mode="baseline_fallback"`.
     """
     weights = compute_weights(
         rolling_scores,
@@ -274,6 +286,7 @@ def ensemble_forecast(
         margin=margin,
         burn_hotkey=burn_hotkey,
         pred_history=pred_history,
+        rolling_scores_05=rolling_scores_05,
     )
     weighted_sum = 0.0
     weight_used = 0.0
@@ -289,16 +302,19 @@ def ensemble_forecast(
     if weight_used > 0.0:
         return {
             "ensemble_prob_high_vol": round(weighted_sum / weight_used, 4),
+            "baseline_prob": round(float(baseline_prob), 4) if baseline_prob is not None else None,
             "mode": "skill_weighted",
             "weighted_miners": active_miners,
             "total_responded": len(predictions),
         }
 
-    # During warm-up (burning to UID 0), expose unweighted median for transparency
     vals = [float(v) for hk, v in predictions.items() if hk != burn_hotkey]
+    fallback_p = round(float(baseline_prob), 4) if baseline_prob is not None else 0.5
     return {
-        "ensemble_prob_high_vol": round(float(statistics.median(vals)), 4) if vals else None,
-        "mode": "warmup_unweighted_median",
+        "ensemble_prob_high_vol": fallback_p,
+        "baseline_prob": fallback_p,
+        "mode": "baseline_fallback",
+        "note": "no miner above dual-EMA margin; returning validator causal baseline",
         "weighted_miners": 0,
         "total_responded": len(vals),
     }

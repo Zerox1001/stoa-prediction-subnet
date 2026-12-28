@@ -1,7 +1,7 @@
 # One-Page Pitch — Hourly Volatility-Regime Prediction Subnet (NetUID `794`)
 
 ## What It Is
-A Bittensor v11 (`bittensor==11.3.17`) subnet on **Testnet NetUID `794`** where miners submit calibrated hourly probabilities (`prob_high_vol ∈ [0, 1]`) that the next full UTC hour's absolute log return for `BTCUSDT`, `ETHUSDT`, or `SOLUSDT` will exceed the prior 7-day (168-hour) median. Miners are scored with an unclipped **baseline-relative Brier skill score** (`((p_base - y)^2 - (p - y)^2) / 0.25`) against a validator-computed causal baseline (`last_hour` + 7-day `hour_of_day`), using `EMA_ALPHA = 0.002` and `WEIGHT_MARGIN = 0.004`.
+A Bittensor v11 (`bittensor==11.3.17`) subnet on **Testnet NetUID `794`** where miners submit calibrated hourly probabilities (`prob_high_vol ∈ [0, 1]`) that the next full UTC hour's absolute log return for `BTCUSDT`, `ETHUSDT`, or `SOLUSDT` will exceed the prior 7-day (168-hour) median. Miners are scored with a **dual-EMA strictly proper Brier skill rule** (`min(ema_base, ema_05) > 0.004`, `EMA_ALPHA = 0.002`), requiring every miner to beat **both** the validator's causal `(last_hour, hour_of_day)` baseline **and** constant `0.50`. When nobody qualifies, 100% weight burns to owner UID `0` and `GET /forecast` returns the causal baseline (`mode="baseline_fallback"`).
 
 ## First Customer Hypothesis (Still to Be Validated)
 - **Target first customer:** Active **DeFi concentrated-liquidity providers (LPs)** and automated LP vault / dynamic-fee hook builders on volatile BTC/ETH/SOL DEX pools. *(Hypothesis — we have zero paying users today and still need to interview 2–3 real LP operators to confirm willingness to pay.)*

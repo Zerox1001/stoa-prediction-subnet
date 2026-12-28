@@ -214,10 +214,12 @@ class PredictionValidator:
         self.api_port = api_port
         self.subtensor = bt.Subtensor(network=network)
         self.pending = {}
-        self.rolling_score = {}
+        self.rolling_score = {}    # hotkey -> baseline-relative EMA
+        self.rolling_score_05 = {} # hotkey -> 0.5-relative EMA
         self.pred_history = {}     # hotkey -> {round_id: prob_high_vol} (last CLUSTER_WINDOW rounds)
         self.last_round_hour = {}  # asset -> hour_start_ts already issued
         self.latest_forecasts = {} # asset -> latest consumer forecast snapshot
+        self.latest_baseline = {}  # asset -> latest causal baseline prob
         self.asset_idx = 0
         self._load_state()
 
@@ -229,6 +231,7 @@ class PredictionValidator:
             with open(path, "r", encoding="utf-8") as f:
                 data = json.load(f)
             self.rolling_score = {k: float(v) for k, v in data.get("rolling_score", {}).items()}
+            self.rolling_score_05 = {k: float(v) for k, v in data.get("rolling_score_05", {}).items()}
             self.pending = data.get("pending", {})
             self.last_round_hour = {k: int(v) for k, v in data.get("last_round_hour", {}).items()}
             self.pred_history = {
@@ -245,6 +248,7 @@ class PredictionValidator:
                 json.dump(
                     {
                         "rolling_score": self.rolling_score,
+                        "rolling_score_05": getattr(self, "rolling_score_05", {}),
                         "pending": self.pending,
                         "last_round_hour": self.last_round_hour,
                         "pred_history": getattr(self, "pred_history", {}),
@@ -355,6 +359,7 @@ class PredictionValidator:
                 except Exception as e:
                     log.debug("miner %s skipped: %s", hk[:8], e)
 
+        base_p = getattr(self, "latest_baseline", {}).get(asset)
         ens = ensemble_forecast(
             preds,
             self.rolling_score,
@@ -362,6 +367,8 @@ class PredictionValidator:
             margin=WEIGHT_MARGIN,
             burn_hotkey=owner_hk,
             pred_history=getattr(self, "pred_history", None),
+            rolling_scores_05=getattr(self, "rolling_score_05", None),
+            baseline_prob=base_p,
         )
         if not hasattr(self, "latest_forecasts"):
             self.latest_forecasts = {}
@@ -423,25 +430,38 @@ class PredictionValidator:
                 continue
 
             p_base = causal_baseline_prob(past_168)
+            if not hasattr(self, "latest_baseline"):
+                self.latest_baseline = {}
+            self.latest_baseline[asset] = p_base
             med_7d = float(statistics.median(past_168))
             preds = data["preds"]
             if not hasattr(self, "pred_history"):
                 self.pred_history = {}
+            if not hasattr(self, "rolling_score_05"):
+                self.rolling_score_05 = {}
             round_scores = {}
+            round_scores_05 = {}
             for hotkey in data.get("active_hks", list(preds.keys())):
-                score = brier_skill_score(preds[hotkey], is_high_vol, baseline_prob=p_base) if hotkey in preds else 0.0
                 if hotkey in preds:
+                    score = brier_skill_score(preds[hotkey], is_high_vol, baseline_prob=p_base)
+                    score_05 = brier_skill_score(preds[hotkey], is_high_vol, baseline_prob=0.5)
                     round_scores[hotkey] = round(score, 6)
+                    round_scores_05[hotkey] = round(score_05, 6)
                     hist = self.pred_history.setdefault(hotkey, {})
                     hist[rid] = round(float(preds[hotkey]), 6)
                     if len(hist) > CLUSTER_WINDOW:
                         oldest = next(iter(hist))
                         del hist[oldest]
+                else:
+                    score = 0.0
+                    score_05 = 0.0
                 prev = self.rolling_score.get(hotkey, 0.0)
                 self.rolling_score[hotkey] = EMA_ALPHA * score + (1.0 - EMA_ALPHA) * prev
+                prev_05 = self.rolling_score_05.get(hotkey, 0.0)
+                self.rolling_score_05[hotkey] = EMA_ALPHA * score_05 + (1.0 - EMA_ALPHA) * prev_05
                 any_scored = True
                 log.info(
-                    "resolved round=%s %s sources=%s hk=%s high_vol=%s p_base=%.3f score=%.3f ema=%.5f",
+                    "resolved round=%s %s sources=%s hk=%s high_vol=%s p_base=%.3f score=%.3f ema=%.5f ema05=%.5f",
                     rid[:8],
                     asset,
                     sources,
@@ -450,6 +470,7 @@ class PredictionValidator:
                     p_base,
                     score,
                     self.rolling_score[hotkey],
+                    self.rolling_score_05[hotkey],
                 )
 
             self._append_public_round(
@@ -466,6 +487,7 @@ class PredictionValidator:
                     "baseline_prob": round(p_base, 6),
                     "predictions": {hk: round(float(p), 6) for hk, p in preds.items()},
                     "scores": round_scores,
+                    "scores_05": round_scores_05,
                 }
             )
 
@@ -476,6 +498,8 @@ class PredictionValidator:
         neurons, owner_hk = read_metagraph_snapshot(self.subtensor, self.netuid)
         active_hotkeys = {n["hotkey"] for n in neurons}
         self.rolling_score = {hk: s for hk, s in self.rolling_score.items() if hk in active_hotkeys}
+        if hasattr(self, "rolling_score_05"):
+            self.rolling_score_05 = {hk: s for hk, s in self.rolling_score_05.items() if hk in active_hotkeys}
         if hasattr(self, "pred_history"):
             self.pred_history = {hk: h for hk, h in self.pred_history.items() if hk in active_hotkeys}
         self._save_state()
@@ -488,6 +512,7 @@ class PredictionValidator:
             margin=WEIGHT_MARGIN,
             burn_hotkey=owner_hk,
             pred_history=getattr(self, "pred_history", None),
+            rolling_scores_05=getattr(self, "rolling_score_05", None),
         )
         if sum(norm) > 0:
             if owner_hk in hotkeys and norm[hotkeys.index(owner_hk)] == 1.0:

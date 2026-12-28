@@ -51,16 +51,27 @@ def verify_record(
 
     preds = record.get("predictions", {})
     recorded_scores = record.get("scores", {})
+    recorded_scores_05 = record.get("scores_05")
     for hk, pred in preds.items():
         expected_score = brier_skill_score(float(pred), expected_outcome, baseline_prob=expected_base)
         if hk not in recorded_scores:
             errors.append(f"missing score for hotkey {hk[:8]}")
-            continue
-        rec_score = float(recorded_scores[hk])
-        if abs(rec_score - expected_score) > tol:
-            errors.append(
-                f"score mismatch for {hk[:8]}: recorded={rec_score:.6f} recomputed={expected_score:.6f}"
-            )
+        else:
+            rec_score = float(recorded_scores[hk])
+            if abs(rec_score - expected_score) > tol:
+                errors.append(
+                    f"score mismatch for {hk[:8]}: recorded={rec_score:.6f} recomputed={expected_score:.6f}"
+                )
+        if recorded_scores_05 is not None:
+            expected_score_05 = brier_skill_score(float(pred), expected_outcome, baseline_prob=0.5)
+            if hk not in recorded_scores_05:
+                errors.append(f"missing scores_05 for hotkey {hk[:8]}")
+            else:
+                rec_score_05 = float(recorded_scores_05[hk])
+                if abs(rec_score_05 - expected_score_05) > tol:
+                    errors.append(
+                        f"scores_05 mismatch for {hk[:8]}: recorded={rec_score_05:.6f} recomputed={expected_score_05:.6f}"
+                    )
 
     return len(errors) == 0, errors
 

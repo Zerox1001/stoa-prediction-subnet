@@ -22,8 +22,8 @@ def load_rounds(path: str) -> list[dict]:
 
 
 def summarize_rounds(records: list[dict]) -> dict:
-    """Compute per-miner and per-asset metrics relative to the validator baseline."""
-    per_miner = defaultdict(lambda: {"scores": [], "miner_briers": [], "base_briers": []})
+    """Compute per-miner and per-asset metrics relative to both validator baseline and constant 0.5."""
+    per_miner = defaultdict(lambda: {"scores": [], "scores_05": [], "miner_briers": [], "base_briers": []})
     per_asset = defaultdict(int)
 
     for rec in records:
@@ -34,11 +34,14 @@ def summarize_rounds(records: list[dict]) -> dict:
 
         preds = rec.get("predictions", {})
         scores = rec.get("scores", {})
+        scores_05 = rec.get("scores_05", {})
         for hk, pred in preds.items():
             p = float(pred)
             m_brier = (p - y) ** 2
             sc = float(scores[hk]) if hk in scores else (base_brier - m_brier) / 0.25
+            sc_05 = float(scores_05[hk]) if hk in scores_05 else (0.25 - m_brier) / 0.25
             per_miner[hk]["scores"].append(sc)
+            per_miner[hk]["scores_05"].append(sc_05)
             per_miner[hk]["miner_briers"].append(m_brier)
             per_miner[hk]["base_briers"].append(base_brier)
 
@@ -46,6 +49,7 @@ def summarize_rounds(records: list[dict]) -> dict:
     for hk, d in sorted(per_miner.items()):
         n = len(d["scores"])
         mean_sc = sum(d["scores"]) / n if n else 0.0
+        mean_sc_05 = sum(d["scores_05"]) / n if n else 0.0
         mean_mb = sum(d["miner_briers"]) / n if n else 0.0
         mean_bb = sum(d["base_briers"]) / n if n else 0.0
         if n > 1:
@@ -61,6 +65,7 @@ def summarize_rounds(records: list[dict]) -> dict:
         miners_summary[hk] = {
             "n": n,
             "mean_skill": mean_sc,
+            "mean_skill_05": mean_sc_05,
             "std": std,
             "se": se,
             "t_stat": t_stat,
@@ -80,12 +85,12 @@ def format_report(summary: dict) -> str:
     lines = [
         f"Resolved rounds: {summary['total_rounds']} | By asset: {summary['by_asset']}",
         "",
-        f"{'Hotkey':<14} | {'n':>5} | {'Mean Skill':>10} | {'SE':>7} | {'t-stat':>7} | {'Miner Brier':>11} | {'Base Brier':>10} | {'Beat Base':>9}",
-        "-" * 92,
+        f"{'Hotkey':<14} | {'n':>5} | {'Skill(base)':>11} | {'Skill(0.5)':>10} | {'SE':>7} | {'t-stat':>7} | {'Miner Brier':>11} | {'Base Brier':>10} | {'Beat Base':>9}",
+        "-" * 105,
     ]
     for hk, m in summary["miners"].items():
         lines.append(
-            f"{hk[:12]:<14} | {m['n']:>5} | {m['mean_skill']:>+10.5f} | {m['se']:>7.4f} | "
+            f"{hk[:12]:<14} | {m['n']:>5} | {m['mean_skill']:>+11.5f} | {m['mean_skill_05']:>+10.5f} | {m['se']:>7.4f} | "
             f"{m['t_stat']:>+7.2f} | {m['miner_brier']:>11.5f} | {m['baseline_brier']:>10.5f} | "
             f"{100.0 * m['beat_baseline_rate']:>8.1f}%"
         )

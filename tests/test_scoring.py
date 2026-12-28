@@ -275,3 +275,44 @@ def test_consumer_forecast_api_and_ensemble():
     body = r_f.json()
     assert body["forecasts"]["BTCUSDT"]["ensemble_prob_high_vol"] == 0.7
     assert body["forecasts"]["BTCUSDT"]["mode"] == "skill_weighted"
+
+
+def test_bad_baseline_camper_still_gets_zero_weight_and_forecast_fallback():
+    """Even when the baseline is terribly wrong (giving 0.50 camper a high baseline-relative EMA),
+    dual-EMA scoring keeps the camper at 0.0 weight, burns to owner UID, and /forecast falls back to baseline."""
+    hks = ["owner", "camper_05"]
+    ema_base = {"owner": 0.0, "camper_05": 0.0}
+    ema_05 = {"owner": 0.0, "camper_05": 0.0}
+
+    # Simulate 200 rounds where baseline predicts 0.15 on high_vol=True (terrible Brier = 0.7225 > 0.25)
+    bad_base = 0.15
+    for _ in range(200):
+        s_base = brier_skill_score(0.50, True, baseline_prob=bad_base)
+        s_05 = brier_skill_score(0.50, True, baseline_prob=0.5)
+        ema_base["camper_05"] = EMA_ALPHA * s_base + (1.0 - EMA_ALPHA) * ema_base["camper_05"]
+        ema_05["camper_05"] = EMA_ALPHA * s_05 + (1.0 - EMA_ALPHA) * ema_05["camper_05"]
+
+    assert ema_base["camper_05"] > 0.10  # way above WEIGHT_MARGIN against bad baseline!
+    assert ema_05["camper_05"] == 0.0    # exact 0.0 against constant 0.5!
+
+    w = compute_weights(
+        ema_base,
+        hks,
+        margin=WEIGHT_MARGIN,
+        burn_hotkey="owner",
+        rolling_scores_05=ema_05,
+    )
+    assert w == [1.0, 0.0]  # 100% burned to owner UID, 0.0 to camper!
+
+    ens = ensemble_forecast(
+        predictions={"camper_05": 0.50},
+        rolling_scores=ema_base,
+        hotkeys=hks,
+        margin=WEIGHT_MARGIN,
+        burn_hotkey="owner",
+        rolling_scores_05=ema_05,
+        baseline_prob=0.6123,
+    )
+    assert ens["mode"] == "baseline_fallback"
+    assert ens["weighted_miners"] == 0
+    assert ens["ensemble_prob_high_vol"] == 0.6123

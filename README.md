@@ -15,14 +15,17 @@ flowchart LR
 ## Incentive Mechanism (Current `main` Rule)
 - **Target (Strictly Causal):** Round is issued **before** `hour_start_ts` begins (one round per asset per UTC hour). Label = `1` if `|log(close[h+1] / close[h])| > median(past 168 hourly |log returns|)`, `0` if below, skipped on exact tie.
 - **Same-Exchange Close Consistency:** Only exchanges providing the full consecutive closed hourly series (both closes of every return) participate in the median, preventing USDT/USD quote mismatch.
-- **Baseline-Relative Strictly Proper Scoring:** The validator computes a simple causal baseline `p_base = causal_baseline_prob(past_168)` from `last_hour > med_7d` and the Laplace-smoothed 7-day same-UTC-hour rate, then scores every miner relative to it:
+- **Dual-EMA Strictly Proper Scoring (Blocks `0.50` Camper Even When Baseline Struggles):** The validator computes a simple causal baseline `p_base = causal_baseline_prob(past_168)` from `last_hour > med_7d` and the Laplace-smoothed 7-day same-UTC-hour rate, and maintains **two EMAs per miner**:
   ```
-  score = ((p_base - y)^2 - (prob_high_vol - y)^2) / 0.25
-  weight_i = max(0.0, ema_i - 0.004)  # margin applied ONLY at weight-setting
+  score_base = ((p_base - y)^2 - (prob_high_vol - y)^2) / 0.25   -> ema_base
+  score_05   = (0.25           - (prob_high_vol - y)^2) / 0.25   -> ema_05
+  weight_i   = max(0.0, min(ema_base_i, ema_05_i) - 0.004)
   ```
+  A miner qualifies **only if both `ema_base > 0.004` and `ema_05 > 0.004`**, using the lower of the two for its weight. When nobody qualifies, 100% weight burns to owner UID `0` and `GET /forecast` returns the validator baseline (`mode="baseline_fallback"`).
 - **Anti-Gaming Properties (`EMA_ALPHA = 0.002`, `WEIGHT_MARGIN = 0.004`, `CLUSTER_EPS = 0.015`):**
-  - Copying `p_base` earns exact **`0.0`** every round (`0.0%` weight).
-  - Always outputting `0.50` scores negative (`-0.00659` OOS mean) vs. the causal baseline.
+  - Copying `p_base` earns exact **`0.0`** on `score_base` every round (`0.0%` weight).
+  - Always outputting `0.50` earns exact **`0.0`** on `score_05` every round (`0.0%` weight permanently, even if `p_base` has a bad streak).
+  - **Untouched Period 3 Dual-EMA Backtest (`N = 2000`, `margin = 0.004`):** `Camper05 Wt` drops from `1.4% → 0.0%`, `20xRand Wt` drops from `5.6% → 0.7%`, and `Skilled Wt` rises from `80.4% → 86.8%` (same `12.5%` zero-weight rate).
   - **UID 0 Burn:** When no non-owner miner exceeds `WEIGHT_MARGIN = 0.004`, 100% weight (`1.0`) is burned to the subnet owner UID (`0` on NetUID `794`) instead of paying noise.
   - **Partial Sybil Cluster Splitting (not a complete Sybil defense):** Positive-weight miners whose rolling predictions (last 50 rounds, ≥10 overlap) match within `CLUSTER_EPS = 0.015` MAD share one cluster credit (`raw_i / |cluster|`). On untouched Period 3 (`N = 2000`, `CLUSTER_EPS = 0.015`), clustering caught 10 copies with up to **±0.02 noise** (`0/10` escaped; `Model A + 10 copies = 29.6%`, `Indep Model B = 61.2%`), **but with ±0.05 noise, 8 of 10 copies escaped** (`Model A + 10 copies = 71.9%`, `Indep Model B = 22.5%`). Honest miners with very similar models could also be grouped (`0/24` falsely grouped on the one pair tested, `min_MAD = 0.0160`).
   - **Independent Auditability:** Every resolved round is appended to `public_rounds.jsonl`; `verify.py` independently recomputes outcomes, `p_base`, and scores from public exchange candles, and `report.py` summarizes skill vs. baseline with sample size `n`.
