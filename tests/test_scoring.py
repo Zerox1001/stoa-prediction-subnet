@@ -473,3 +473,79 @@ def test_verify_supports_both_old_and_new_cutoff_rules():
     }
     ok_new, errs_new = verify_record(new_rec, oracle_fn=mock_oracle)
     assert ok_new, errs_new
+
+
+def test_forecast_uses_target_hour_cutoff_baseline(monkeypatch, tmp_path):
+    """When issuing a round, validator.forward() computes the baseline for the SAME
+    target hour at info_cutoff_ts (ignoring any stale latest_baseline), keeps it with
+    the pending round, and serves it in GET /forecast."""
+    from fastapi.testclient import TestClient
+    from template.scoring import HORIZON_GAP_HOURS, info_cutoff_ts
+
+    v = PredictionValidator.__new__(PredictionValidator)
+    v.wallet = SimpleNamespace(hotkey=SimpleNamespace(ss58_address="hk_owner"))
+    v.netuid = 794
+    v.network = "test"
+    v.state_file = str(tmp_path / "state.json")
+    v.rounds_log = str(tmp_path / "public_rounds.jsonl")
+    v.rolling_score = {"hk_owner": 0.0, "hk_m1": 0.0}
+    v.rolling_score_05 = {"hk_owner": 0.0, "hk_m1": 0.0}
+    v.last_round_hour = {}
+    v.pending = {}
+    v.asset_idx = 0
+    v.miner_url = None
+    v.miner_urls = {"hk_m1": "http://127.0.0.1:9999"}
+    # Deliberately set a stale previous-hour baseline to verify it is NOT used!
+    v.latest_baseline = {"BTCUSDT": 0.1111}
+
+    fake_mg = {
+        "owner_hotkey": "hk_owner",
+        "hotkeys": ["hk_owner", "hk_m1"],
+        "axons": [{"ip": 0, "port": 0}, {"ip": 0, "port": 0}],
+    }
+    v.subtensor = SimpleNamespace(read=lambda name, **kw: fake_mg)
+
+    async def fake_sleep(_s):
+        return None
+
+    async def fake_query(client, url, miner_hk, body):
+        req_id = json.loads(body.decode("utf-8"))["request_id"]
+        return {"request_id": req_id, "prob_high_vol": 0.62}
+
+    seen_calls = []
+
+    def fake_cutoff_base(asset, hour_start, lookback=VOL_LOOKBACK_HOURS, exchanges=(), horizon_gap=HORIZON_GAP_HOURS):
+        seen_calls.append((asset, hour_start, horizon_gap))
+        return 0.6183
+
+    monkeypatch.setattr(val_mod.asyncio, "sleep", fake_sleep)
+    monkeypatch.setattr(v, "_query_miner", fake_query)
+    monkeypatch.setattr(val_mod, "get_cutoff_baseline_prob", fake_cutoff_base)
+
+    asyncio.run(v.forward())
+
+    assert len(seen_calls) == 1
+    asset, hs, gap = seen_calls[0]
+    assert asset == "BTCUSDT"
+    assert gap == HORIZON_GAP_HOURS
+    expected_cutoff = info_cutoff_ts(hs, HORIZON_GAP_HOURS)
+
+    # Kept with pending round
+    assert len(v.pending) == 1
+    round_data = next(iter(v.pending.values()))
+    assert round_data["hour_start_ts"] == hs
+    assert round_data["cutoff_ts"] == expected_cutoff
+    assert round_data["horizon_gap_hours"] == HORIZON_GAP_HOURS
+    assert round_data["baseline_prob"] == pytest.approx(0.6183)
+
+    # Served in GET /forecast (not stale 0.1111!)
+    client = TestClient(v.build_consumer_app())
+    r = client.get("/forecast")
+    assert r.status_code == 200
+    fc = r.json()["forecasts"]["BTCUSDT"]
+    assert fc["hour_start_ts"] == hs
+    assert fc["cutoff_ts"] == expected_cutoff
+    assert fc["horizon_gap_hours"] == HORIZON_GAP_HOURS
+    assert fc["baseline_prob"] == pytest.approx(0.6183)
+    assert fc["ensemble_prob_high_vol"] == pytest.approx(0.6183)
+    assert fc["mode"] == "baseline_fallback"

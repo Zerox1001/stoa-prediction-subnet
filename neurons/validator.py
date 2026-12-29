@@ -159,6 +159,51 @@ def get_hourly_volatility_series(
     return median_rets[-1], median_rets[:-1], tuple(sources_used)
 
 
+def get_cutoff_baseline_prob(
+    asset: str,
+    hour_start_ts: int,
+    lookback: int = VOL_LOOKBACK_HOURS,
+    exchanges: tuple[str, ...] = ("binance", "coinbase", "kraken"),
+    horizon_gap: int = HORIZON_GAP_HOURS,
+) -> float:
+    """
+    Compute the validator's causal baseline probability for target hour `hour_start_ts`
+    using ONLY closed candles strictly ending at `cutoff_ts = info_cutoff_ts(hour_start_ts, horizon_gap)`.
+    Safe to call at round-issue time (before `hour_start_ts`).
+    """
+    fetchers = {
+        "binance": _fetch_binance_hourly,
+        "coinbase": _fetch_coinbase_hourly,
+        "kraken": _fetch_kraken_hourly,
+    }
+    cutoff = info_cutoff_ts(hour_start_ts, horizon_gap)
+    # Need `lookback + 1` consecutive closed candles ending at `cutoff` (open_ts = cutoff - (lookback+1)*3600 .. cutoff - 3600)
+    required_ts = [cutoff - (lookback + 1 - i) * HOUR_SECONDS for i in range(lookback + 1)]
+    per_exchange_returns = []
+    for name in exchanges:
+        fn = fetchers.get(name)
+        if fn is None:
+            continue
+        try:
+            candle_map = fn(asset, cutoff, lookback + 6)
+            if all(ts in candle_map for ts in required_ts):
+                closes = [candle_map[ts] for ts in required_ts]
+                rets = compute_abs_log_returns(closes)
+                if len(rets) == lookback:
+                    per_exchange_returns.append(rets)
+        except Exception as e:
+            log.warning("[baseline] %s failed for %s: %s", name, asset, e)
+
+    if not per_exchange_returns:
+        raise RuntimeError(f"No exchange had full {lookback + 1}h cutoff series for {asset}")
+
+    median_rets = [
+        float(statistics.median(series[i] for series in per_exchange_returns))
+        for i in range(lookback)
+    ]
+    return causal_baseline_prob(median_rets, lookback=lookback, horizon_gap=horizon_gap)
+
+
 def neuron_url(axon, fallback_url: str | None = None) -> str | None:
     """Build http://ip:port from a metagraph axon dict/object (supports int or str IP)."""
     if axon is not None:
@@ -367,7 +412,14 @@ class PredictionValidator:
                 except Exception as e:
                     log.debug("miner %s skipped: %s", hk[:8], e)
 
-        base_p = getattr(self, "latest_baseline", {}).get(asset)
+        cutoff_ts = info_cutoff_ts(hour_start, HORIZON_GAP_HOURS)
+        try:
+            base_p = await asyncio.to_thread(
+                get_cutoff_baseline_prob, asset, hour_start, VOL_LOOKBACK_HOURS, ("binance", "coinbase", "kraken"), HORIZON_GAP_HOURS
+            )
+        except Exception as e:
+            log.warning("cutoff baseline fetch failed for %s: %s", asset, e)
+            base_p = None
         ens = ensemble_forecast(
             preds,
             self.rolling_score,
@@ -383,6 +435,8 @@ class PredictionValidator:
         self.latest_forecasts[asset] = {
             "round_id": request_id,
             "hour_start_ts": hour_start,
+            "cutoff_ts": cutoff_ts,
+            "horizon_gap_hours": HORIZON_GAP_HOURS,
             "resolve_at": resolve_at,
             **ens,
         }
@@ -390,6 +444,9 @@ class PredictionValidator:
         self.pending[request_id] = {
             "asset": asset,
             "hour_start_ts": hour_start,
+            "cutoff_ts": cutoff_ts,
+            "horizon_gap_hours": HORIZON_GAP_HOURS,
+            "baseline_prob": base_p,
             "resolve_at": resolve_at,
             "preds": preds,
             "active_hks": active_hks,
@@ -397,11 +454,14 @@ class PredictionValidator:
         self.last_round_hour[asset] = hour_start
         self._save_state()
         log.info(
-            "issued round=%s asset=%s hour_start=%d resolve_at=%d preds=%d",
+            "issued round=%s asset=%s hour_start=%d cutoff_ts=%d horizon_gap=%d resolve_at=%d p_base=%s preds=%d",
             request_id[:8],
             asset,
             hour_start,
+            cutoff_ts,
+            HORIZON_GAP_HOURS,
             resolve_at,
+            f"{base_p:.4f}" if base_p is not None else "None",
             len(preds),
         )
 
