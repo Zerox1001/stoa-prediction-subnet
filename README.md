@@ -72,3 +72,14 @@ flowchart LR
 python -m pytest -v
 python simulate_local.py
 ```
+
+## Join NetUID `794` as an External Miner (2 Minutes, No GPU)
+See [SETUP_COMMANDS.md](SETUP_COMMANDS.md) for full steps, or run directly with a testnet-only wallet registered on NetUID `794`:
+```bash
+python -u -m neurons.miner \
+  --wallet <YOUR_TESTNET_WALLET> --hotkey <YOUR_HOTKEY> \
+  --netuid 794 --network test \
+  --host 0.0.0.0 --port 8091 \
+  --serve-axon --external-ip <YOUR_PUBLIC_IP> \
+  --trusted-validator 5DtTrn5hgmUeATuF5zWWvokvjqxttNVhkxPFRSfP53tVvwcF
+```
