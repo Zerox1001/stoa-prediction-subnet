@@ -101,13 +101,26 @@ def format_report(summary: dict) -> str:
     return "\n".join(lines)
 
 
+def format_split_report(records: list[dict]) -> str:
+    """Format separate reports for legacy (horizon_gap_hours=0) and aligned (horizon_gap_hours=1) rounds."""
+    old_recs = [r for r in records if int(r.get("horizon_gap_hours", 0)) == 0]
+    new_recs = [r for r in records if int(r.get("horizon_gap_hours", 0)) == 1]
+    sections = []
+    if old_recs:
+        sections.append("=== OLD ROUNDS (horizon_gap_hours=0 / misaligned pre-v4) ===\n" + format_report(summarize_rounds(old_recs)))
+    if new_recs:
+        sections.append("=== ALIGNED-CUTOFF ROUNDS (horizon_gap_hours=1 / v4) ===\n" + format_report(summarize_rounds(new_recs)))
+    if not sections:
+        return format_report(summarize_rounds(records))
+    return "\n\n".join(sections)
+
+
 def main():
     parser = argparse.ArgumentParser(description="Summarize public_rounds.jsonl vs validator baseline")
     parser.add_argument("path", nargs="?", default="public_rounds.jsonl")
     args = parser.parse_args()
     records = load_rounds(args.path)
-    summary = summarize_rounds(records)
-    print(format_report(summary))
+    print(format_split_report(records))
 
 
 if __name__ == "__main__":
