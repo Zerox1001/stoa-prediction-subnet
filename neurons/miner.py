@@ -8,9 +8,13 @@ Incoming POST /predict requests are authenticated with `bt.http_auth.verify`.
 
 import argparse
 import logging
+import math
 import os
+import statistics
 import threading
 import time
+from datetime import datetime, timezone
+import numpy as np
 import requests
 import uvicorn
 import bittensor as bt
@@ -24,6 +28,7 @@ from template.scoring import (
     fit_vol_logreg,
     info_cutoff_ts,
     predict_vol_prob,
+    volatility_label,
 )
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -47,7 +52,8 @@ KRAKEN_PAIRS = {"BTCUSDT": "XBTUSD", "ETHUSDT": "ETHUSD", "SOLUSDT": "SOLUSD"}
 COINBASE_PAIRS = {"BTCUSDT": "BTC-USD", "ETHUSDT": "ETH-USD", "SOLUSDT": "SOL-USD"}
 
 
-def _fetch_binance_closes(asset: str, before_ts: float, limit: int) -> list[float]:
+def _fetch_binance_ohlcv(asset: str, before_ts: float, limit: int) -> list[tuple[int, float, float, float, float, float]]:
+    """Return chronological (open_ts_sec, open, high, low, close, volume) closed strictly before before_ts."""
     end_ms = int(before_ts * 1000) - 1
     r = requests.get(
         "https://api.binance.com/api/v3/klines",
@@ -57,10 +63,14 @@ def _fetch_binance_closes(asset: str, before_ts: float, limit: int) -> list[floa
     r.raise_for_status()
     klines = r.json()
     cutoff_ms = int(before_ts * 1000)
-    return [float(k[4]) for k in klines if int(k[6]) < cutoff_ms]
+    return [
+        (int(k[0]) // 1000, float(k[1]), float(k[2]), float(k[3]), float(k[4]), float(k[5]))
+        for k in klines
+        if int(k[6]) < cutoff_ms
+    ]
 
 
-def _fetch_kraken_closes(asset: str, before_ts: float, limit: int) -> list[float]:
+def _fetch_kraken_ohlcv(asset: str, before_ts: float, limit: int) -> list[tuple[int, float, float, float, float, float]]:
     pair = KRAKEN_PAIRS[asset]
     since = int(before_ts) - max(limit, 200) * 3600
     r = requests.get(
@@ -75,13 +85,17 @@ def _fetch_kraken_closes(asset: str, before_ts: float, limit: int) -> list[float
     result = data["result"]
     candles = next(v for k, v in result.items() if k != "last")
     # Kraken OHLC row: [time_sec, open, high, low, close, vwap, volume, count]
-    closes = [float(c[4]) for c in candles if int(c[0]) + 3600 <= int(before_ts)]
-    return closes[-limit:]
+    rows = [
+        (int(c[0]), float(c[1]), float(c[2]), float(c[3]), float(c[4]), float(c[6]))
+        for c in candles
+        if int(c[0]) + 3600 <= int(before_ts)
+    ]
+    return rows[-limit:]
 
 
-def _fetch_coinbase_closes(asset: str, before_ts: float, limit: int) -> list[float]:
+def _fetch_coinbase_ohlcv(asset: str, before_ts: float, limit: int) -> list[tuple[int, float, float, float, float, float]]:
     pair = COINBASE_PAIRS[asset]
-    rows: dict[int, float] = {}
+    rows: dict[int, tuple[int, float, float, float, float, float]] = {}
     end_ts = int(before_ts)
     pages = max(1, (limit + 299) // 300)
     for _ in range(min(pages, 4)):
@@ -92,10 +106,11 @@ def _fetch_coinbase_closes(asset: str, before_ts: float, limit: int) -> list[flo
             timeout=10,
         )
         r.raise_for_status()
+        # Coinbase row: [time_sec, low, high, open, close, volume]
         for c in r.json():
             open_ts = int(c[0])
             if open_ts + 3600 <= int(before_ts):
-                rows[open_ts] = float(c[4])
+                rows[open_ts] = (open_ts, float(c[3]), float(c[2]), float(c[1]), float(c[4]), float(c[5]))
         end_ts = start_ts
         if len(rows) >= limit:
             break
@@ -103,26 +118,160 @@ def _fetch_coinbase_closes(asset: str, before_ts: float, limit: int) -> list[flo
     return ordered[-limit:]
 
 
-def fetch_closed_hourly_closes(asset: str, before_ts: float, limit: int = TRAIN_BARS) -> list[float]:
+def _fetch_binance_closes(asset: str, before_ts: float, limit: int) -> list[float]:
+    return [b[4] for b in _fetch_binance_ohlcv(asset, before_ts, limit)]
+
+
+def _fetch_kraken_closes(asset: str, before_ts: float, limit: int) -> list[float]:
+    return [b[4] for b in _fetch_kraken_ohlcv(asset, before_ts, limit)]
+
+
+def _fetch_coinbase_closes(asset: str, before_ts: float, limit: int) -> list[float]:
+    return [b[4] for b in _fetch_coinbase_ohlcv(asset, before_ts, limit)]
+
+
+def fetch_closed_hourly_ohlcv(
+    asset: str,
+    before_ts: float,
+    limit: int = TRAIN_BARS,
+) -> list[tuple[int, float, float, float, float, float]]:
     """
-    Fetch closed 1h candles strictly prior to `before_ts` (no future data).
+    Fetch closed 1h OHLCV bars strictly prior to `before_ts` (no future data).
     Tries Binance first, then falls back to Kraken and Coinbase (works from US IPs).
     """
     last_err: Exception | None = None
     for name, fn in (
-        ("binance", _fetch_binance_closes),
-        ("kraken", _fetch_kraken_closes),
-        ("coinbase", _fetch_coinbase_closes),
+        ("binance", _fetch_binance_ohlcv),
+        ("kraken", _fetch_kraken_ohlcv),
+        ("coinbase", _fetch_coinbase_ohlcv),
     ):
         try:
-            closes = fn(asset, before_ts, limit)
-            if len(closes) >= VOL_LOOKBACK_HOURS + 1:
-                return closes
-            raise RuntimeError(f"{name} returned only {len(closes)} closed bars")
+            bars = fn(asset, before_ts, limit)
+            if len(bars) >= VOL_LOOKBACK_HOURS + 1:
+                return bars
+            raise RuntimeError(f"{name} returned only {len(bars)} closed bars")
         except Exception as e:
             last_err = e
             log.warning("[miner] %s fetch failed for %s: %s", name, asset, e)
     raise RuntimeError(f"All candle sources failed for {asset}: {last_err}")
+
+
+def fetch_closed_hourly_closes(asset: str, before_ts: float, limit: int = TRAIN_BARS) -> list[float]:
+    """Fetch closed 1h close prices strictly prior to `before_ts`."""
+    return [b[4] for b in fetch_closed_hourly_ohlcv(asset, before_ts=before_ts, limit=limit)]
+
+
+def extract_ohlcv_features(
+    rets_window: list[float],
+    ranges_window: list[float],
+    vols_window: list[float],
+    target_ts: int,
+    lookback: int = VOL_LOOKBACK_HOURS,
+    horizon_gap: int = HORIZON_GAP_HOURS,
+) -> list[float]:
+    """
+    Strictly causal 9-feature vector from `lookback` hourly bars ending at `info_cutoff_ts`:
+      [1.0, log1p(r1), log1p(r6), log1p(r24), log1p(hl1), log1p(hl6), log1p(v1), hod_rate - 0.5, is_weekend - 0.2857]
+    """
+    if len(rets_window) < lookback or len(ranges_window) < lookback or len(vols_window) < lookback:
+        raise ValueError(f"Need at least {lookback} past bars")
+    r_win = rets_window[-lookback:]
+    hl_win = ranges_window[-lookback:]
+    v_win = vols_window[-lookback:]
+
+    med_r = float(statistics.median(r_win))
+    if med_r <= 0.0:
+        return [1.0] + [0.0] * 8
+
+    r1 = r_win[-1] / med_r
+    r6 = (sum(r_win[-6:]) / 6.0) / med_r
+    r24 = (sum(r_win[-24:]) / 24.0) / med_r
+
+    med_hl = float(statistics.median(hl_win)) or 1e-6
+    hl1 = hl_win[-1] / med_hl
+    hl6 = (sum(hl_win[-6:]) / 6.0) / med_hl
+
+    med_v = float(statistics.median(v_win)) or 1e-6
+    v1 = v_win[-1] / med_v
+
+    hod_offset = int(horizon_gap) % 24
+    same_hod = r_win[hod_offset::24]
+    hod_rate = (sum(1.0 for v in same_hod if v > med_r) + 1.0) / (len(same_hod) + 2.0)
+
+    dt = datetime.fromtimestamp(int(target_ts), tz=timezone.utc)
+    is_weekend = 1.0 if dt.weekday() >= 5 else 0.0
+
+    return [
+        1.0,
+        math.log1p(r1),
+        math.log1p(r6),
+        math.log1p(r24),
+        math.log1p(hl1),
+        math.log1p(hl6),
+        math.log1p(v1),
+        hod_rate - 0.5,
+        is_weekend - 0.2857,
+    ]
+
+
+def _ohlcv_to_series(
+    bars: list[tuple[int, float, float, float, float, float]],
+) -> tuple[list[int], list[float], list[float], list[float]]:
+    ts = [int(b[0]) for b in bars]
+    closes = [float(b[4]) for b in bars]
+    rets = compute_abs_log_returns(closes)
+    ranges = [abs(math.log(max(float(b[2]), 1e-9) / max(float(b[3]), 1e-9))) for b in bars[1:]]
+    vols = [max(float(b[5]), 0.0) for b in bars[1:]]
+    return ts, rets, ranges, vols
+
+
+def fit_ohlcv_logreg(
+    bars: list[tuple[int, float, float, float, float, float]],
+    lookback: int = VOL_LOOKBACK_HOURS,
+    horizon_gap: int = HORIZON_GAP_HOURS,
+    lr: float = 0.15,
+    steps: int = 200,
+    l2: float = 0.01,
+) -> list[float]:
+    """Fit L2-regularized causal 9-feature OHLCV+weekend logistic regression for `horizon_gap`."""
+    ts, rets, ranges, vols = _ohlcv_to_series(bars)
+    gap = int(horizon_gap)
+    X_rows = []
+    y_rows = []
+    for t in range(lookback + gap, len(rets)):
+        lbl = volatility_label(rets[t], rets[t - lookback : t], lookback=lookback)
+        if lbl is None:
+            continue
+        c0 = t - lookback - gap
+        c1 = t - gap
+        X_rows.append(extract_ohlcv_features(rets[c0:c1], ranges[c0:c1], vols[c0:c1], ts[t + 1], lookback, gap))
+        y_rows.append(1.0 if lbl else 0.0)
+    if len(X_rows) < 20:
+        return [0.0] * 9
+    X = np.array(X_rows, dtype=np.float64)
+    y = np.array(y_rows, dtype=np.float64)
+    w = np.zeros(X.shape[1], dtype=np.float64)
+    reg = np.ones_like(w) * l2
+    reg[0] = 0.0
+    for _ in range(steps):
+        z = np.clip(X @ w, -20.0, 20.0)
+        p = 1.0 / (1.0 + np.exp(-z))
+        w -= lr * ((X.T @ (p - y)) / len(y) + reg * w)
+    return w.tolist()
+
+
+def predict_ohlcv_prob(
+    bars: list[tuple[int, float, float, float, float, float]],
+    weights: list[float],
+    target_ts: int,
+    lookback: int = VOL_LOOKBACK_HOURS,
+    horizon_gap: int = HORIZON_GAP_HOURS,
+) -> float:
+    """Predict calibrated P(high_vol) in [0.05, 0.95] from OHLCV bars strictly prior to cutoff."""
+    _, rets, ranges, vols = _ohlcv_to_series(bars)
+    feats = extract_ohlcv_features(rets, ranges, vols, target_ts=target_ts, lookback=lookback, horizon_gap=horizon_gap)
+    z = max(-20.0, min(20.0, sum(f * wi for f, wi in zip(feats, weights))))
+    return max(0.05, min(0.95, 1.0 / (1.0 + math.exp(-z))))
 
 
 def forecast_high_vol(
@@ -131,29 +280,42 @@ def forecast_high_vol(
     now_ts: float | None = None,
     fetcher=None,
 ) -> float:
-    """Strictly causal logistic-regression forecast for [hour_start_ts, hour_start_ts + 3600].
+    """Strictly causal 9-feature OHLCV+weekend logistic-regression forecast for [hour_start_ts, hour_start_ts + 3600].
 
     Uses the single information cutoff `cutoff_ts = info_cutoff_ts(hour_start_ts)`
     (`hour_start_ts - 3600`), so the last known closed candle ends 1 hour before
-    `hour_start_ts` — matching both training (`fit_vol_logreg`) and validator baseline.
+    `hour_start_ts` — matching both training (`fit_ohlcv_logreg`) and validator baseline.
     """
     now = time.time() if now_ts is None else float(now_ts)
     causal_cutoff = min(now, float(info_cutoff_ts(hour_start_ts, HORIZON_GAP_HOURS)))
-    fetch_fn = fetch_closed_hourly_closes if fetcher is None else fetcher
+    fetch_fn = fetch_closed_hourly_ohlcv if fetcher is None else fetcher
     cache = STATE["model_cache"].get(asset)
 
     if cache is None or (now - cache["fitted_at"]) >= REFIT_INTERVAL_SECONDS:
-        closes = fetch_fn(asset, before_ts=causal_cutoff, limit=TRAIN_BARS)
-        weights = fit_vol_logreg(closes, lookback=VOL_LOOKBACK_HOURS, horizon_gap=HORIZON_GAP_HOURS)
-        STATE["model_cache"][asset] = {"weights": weights, "fitted_at": now}
+        bars = fetch_fn(asset, before_ts=causal_cutoff, limit=TRAIN_BARS)
+        if bars and not isinstance(bars[0], (tuple, list)):
+            # Backward-compatible fallback if a caller passes a closes-only fetcher
+            weights = fit_vol_logreg(bars, lookback=VOL_LOOKBACK_HOURS, horizon_gap=HORIZON_GAP_HOURS)
+            STATE["model_cache"][asset] = {"weights": weights, "fitted_at": now, "mode": "closes"}
+        else:
+            weights = fit_ohlcv_logreg(bars, lookback=VOL_LOOKBACK_HOURS, horizon_gap=HORIZON_GAP_HOURS)
+            STATE["model_cache"][asset] = {"weights": weights, "fitted_at": now, "mode": "ohlcv"}
     else:
-        closes = fetch_fn(asset, before_ts=causal_cutoff, limit=VOL_LOOKBACK_HOURS + 5)
+        bars = fetch_fn(asset, before_ts=causal_cutoff, limit=VOL_LOOKBACK_HOURS + 5)
         weights = cache["weights"]
 
-    rets = compute_abs_log_returns(closes)
-    if len(rets) < VOL_LOOKBACK_HOURS:
+    if not bars or len(bars) < VOL_LOOKBACK_HOURS + 1:
         return 0.50
-    return predict_vol_prob(rets, weights, lookback=VOL_LOOKBACK_HOURS, horizon_gap=HORIZON_GAP_HOURS)
+    if not isinstance(bars[0], (tuple, list)):
+        rets = compute_abs_log_returns(bars)
+        return predict_vol_prob(rets, weights, lookback=VOL_LOOKBACK_HOURS, horizon_gap=HORIZON_GAP_HOURS)
+    return predict_ohlcv_prob(
+        bars,
+        weights,
+        target_ts=int(hour_start_ts),
+        lookback=VOL_LOOKBACK_HOURS,
+        horizon_gap=HORIZON_GAP_HOURS,
+    )
 
 
 @app.get("/health")

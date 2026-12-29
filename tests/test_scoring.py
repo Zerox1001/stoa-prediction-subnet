@@ -549,3 +549,110 @@ def test_forecast_uses_target_hour_cutoff_baseline(monkeypatch, tmp_path):
     assert fc["baseline_prob"] == pytest.approx(0.6183)
     assert fc["ensemble_prob_high_vol"] == pytest.approx(0.6183)
     assert fc["mode"] == "baseline_fallback"
+
+
+def test_ohlcv_9feat_cutoff_blocks_post_cutoff_candle():
+    """Mutating open/high/low/close/volume of any candle closing AFTER info_cutoff_ts
+    must NOT change the 9-feature OHLCV miner's live forecast."""
+    import math
+    from neurons import miner as miner_mod
+    from template.scoring import HORIZON_GAP_HOURS, info_cutoff_ts
+
+    # 2026-12-26 00:00:00 UTC (Saturday — divisible by 3600)
+    hour_start = 1798243200
+    assert info_cutoff_ts(hour_start, HORIZON_GAP_HOURS) == hour_start - 3600
+
+    base_bars = {}
+    price = 100.0
+    for i in range(300):
+        open_ts = hour_start - (300 - i) * 3600
+        step = 0.002 + 0.005 * ((i % 24) == 10) + 0.001 * (i % 5)
+        nxt = price * math.exp(step if i % 2 == 0 else -step)
+        high = max(price, nxt) * (1.0 + 0.003 * (1 + (i % 4)))
+        low = min(price, nxt) * (1.0 - 0.003 * (1 + (i % 3)))
+        vol = 100.0 + 25.0 * (i % 7)
+        base_bars[open_ts] = (open_ts, price, high, low, nxt, vol)
+        price = nxt
+
+    mutated_bars = dict(base_bars)
+    # Extreme mutation on the post-cutoff candle [hour_start - 3600, hour_start]
+    t_post = hour_start - 3600
+    b = base_bars[t_post]
+    mutated_bars[t_post] = (t_post, b[1], b[2] * 500.0, b[3] * 0.01, b[4] * 50.0, b[5] * 10000.0)
+
+    def make_fetcher(bmap):
+        def _fetch(asset, before_ts, limit):
+            ordered = [bmap[t] for t in sorted(bmap) if t + 3600 <= int(before_ts)]
+            return ordered[-limit:]
+        return _fetch
+
+    miner_mod.STATE["model_cache"].clear()
+    p_clean = miner_mod.forecast_high_vol(
+        "BTCUSDT", hour_start, now_ts=hour_start - 60, fetcher=make_fetcher(base_bars)
+    )
+    miner_mod.STATE["model_cache"].clear()
+    p_mut = miner_mod.forecast_high_vol(
+        "BTCUSDT", hour_start, now_ts=hour_start - 60, fetcher=make_fetcher(mutated_bars)
+    )
+    assert p_clean == p_mut
+    assert len(miner_mod.STATE["model_cache"]["BTCUSDT"]["weights"]) == 9
+
+
+def test_ohlcv_9feat_training_and_live_parity():
+    """All 9 features in fit_ohlcv_logreg training must match live forecast features at
+    info_cutoff_ts to 1e-12, with hod_rate and is_weekend aligned to target hour_start_ts."""
+    import math
+    from datetime import datetime, timezone
+    from neurons import miner as miner_mod
+    from template.scoring import HORIZON_GAP_HOURS, info_cutoff_ts
+
+    # Start 200h before Saturday 2026-12-26 00:00:00 UTC so target index t=199 is Saturday 00:00 UTC
+    # while cutoff_ts is Friday 23:00 UTC!
+    sat_midnight = 1798243200
+    assert datetime.fromtimestamp(sat_midnight, tz=timezone.utc).weekday() == 5  # Saturday
+    assert datetime.fromtimestamp(sat_midnight - 3600, tz=timezone.utc).weekday() == 4  # Friday
+
+    gap = HORIZON_GAP_HOURS
+    t = 199  # target return index in rets; target candle is bars[t + 1] with open_ts = sat_midnight
+    start_ts = sat_midnight - (t + 1) * 3600
+
+    bars = []
+    price = 100.0
+    for k in range(230):
+        open_ts = start_ts + k * 3600
+        # Make every Saturday-midnight UTC hour (open_ts % 86400 == 0) high-volatility
+        is_target_hod = (open_ts % 86400) == 0
+        ret = 0.04 if is_target_hod else 0.001 + 0.0002 * (k % 5)
+        nxt = price * math.exp(ret)
+        high = max(price, nxt) * (1.0 + (0.02 if is_target_hod else 0.002 + 0.0003 * (k % 4)))
+        low = min(price, nxt) * (1.0 - (0.015 if is_target_hod else 0.002))
+        vol = 500.0 if is_target_hod else 100.0 + 10.0 * (k % 9)
+        bars.append((open_ts, price, high, low, nxt, vol))
+        price = nxt
+
+    assert bars[t + 1][0] == sat_midnight
+
+    # Training features for target t (exact logic used inside fit_ohlcv_logreg)
+    ts, rets, ranges, vols = miner_mod._ohlcv_to_series(bars)
+    c0 = t - VOL_LOOKBACK_HOURS - gap
+    c1 = t - gap
+    train_feats = miner_mod.extract_ohlcv_features(
+        rets[c0:c1], ranges[c0:c1], vols[c0:c1], target_ts=ts[t + 1], lookback=VOL_LOOKBACK_HOURS, horizon_gap=gap
+    )
+
+    # Live features fetched strictly before cutoff_ts = info_cutoff_ts(sat_midnight, gap)
+    cutoff = info_cutoff_ts(sat_midnight, gap)
+    live_bars = [b for b in bars if b[0] + 3600 <= cutoff]
+    _, l_rets, l_ranges, l_vols = miner_mod._ohlcv_to_series(live_bars)
+    live_feats = miner_mod.extract_ohlcv_features(
+        l_rets, l_ranges, l_vols, target_ts=sat_midnight, lookback=VOL_LOOKBACK_HOURS, horizon_gap=gap
+    )
+
+    assert len(train_feats) == len(live_feats) == 9
+    for a, b in zip(train_feats, live_feats):
+        assert a == pytest.approx(b, abs=1e-12)
+
+    # Index 7: hod_rate - 0.5 must reflect all 7 high-vol hits at 00:00 UTC -> (7+1)/(7+2) - 0.5
+    assert live_feats[7] == pytest.approx((7.0 + 1.0) / (7.0 + 2.0) - 0.5, abs=1e-9)
+    # Index 8: is_weekend - 0.2857 must reflect Saturday (target_ts), NOT Friday (cutoff_ts)!
+    assert live_feats[8] == pytest.approx(1.0 - 0.2857, abs=1e-9)
