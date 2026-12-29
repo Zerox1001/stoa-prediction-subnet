@@ -101,15 +101,38 @@ def format_report(summary: dict) -> str:
     return "\n".join(lines)
 
 
-def format_split_report(records: list[dict]) -> str:
-    """Format separate reports for legacy (horizon_gap_hours=0) and aligned (horizon_gap_hours=1) rounds."""
+# Deployment timestamp of 9-feature OHLCV+weekend miner on Altare (2026-12-29 22:06:27 UTC).
+# Rounds with cutoff_ts < this were predicted by the 5-feature close-only miner;
+# rounds with cutoff_ts >= this were predicted by the 9-feature OHLCV+weekend miner.
+OHLCV_9FEAT_DEPLOY_TS = 1798581987
+
+
+def format_split_report(records: list[dict], deploy_ts: int = OHLCV_9FEAT_DEPLOY_TS) -> str:
+    """Format separate reports for legacy (horizon_gap_hours=0) and aligned (horizon_gap_hours=1)
+    rounds, further splitting v4 aligned rounds before vs. after the 9-feature OHLCV deploy."""
     old_recs = [r for r in records if int(r.get("horizon_gap_hours", 0)) == 0]
-    new_recs = [r for r in records if int(r.get("horizon_gap_hours", 0)) == 1]
+    v4_recs = [r for r in records if int(r.get("horizon_gap_hours", 0)) == 1]
+    v4_pre = [r for r in v4_recs if int(r.get("cutoff_ts", 0)) < deploy_ts]
+    v4_post = [r for r in v4_recs if int(r.get("cutoff_ts", 0)) >= deploy_ts]
+
     sections = []
     if old_recs:
         sections.append("=== OLD ROUNDS (horizon_gap_hours=0 / misaligned pre-v4) ===\n" + format_report(summarize_rounds(old_recs)))
-    if new_recs:
-        sections.append("=== ALIGNED-CUTOFF ROUNDS (horizon_gap_hours=1 / v4) ===\n" + format_report(summarize_rounds(new_recs)))
+    if v4_pre:
+        sections.append(
+            f"=== ALIGNED-CUTOFF ROUNDS BEFORE 9-FEAT DEPLOY (horizon_gap_hours=1, cutoff_ts < {deploy_ts}) ===\n"
+            + format_report(summarize_rounds(v4_pre))
+        )
+    if v4_post:
+        sections.append(
+            f"=== ALIGNED-CUTOFF ROUNDS AFTER 9-FEAT DEPLOY (horizon_gap_hours=1, cutoff_ts >= {deploy_ts}) ===\n"
+            + format_report(summarize_rounds(v4_post))
+        )
+    elif v4_pre:
+        sections.append(
+            f"=== ALIGNED-CUTOFF ROUNDS AFTER 9-FEAT DEPLOY (horizon_gap_hours=1, cutoff_ts >= {deploy_ts}) ===\n"
+            "Resolved rounds: 0 (awaiting first post-deploy resolution)"
+        )
     if not sections:
         return format_report(summarize_rounds(records))
     return "\n\n".join(sections)
