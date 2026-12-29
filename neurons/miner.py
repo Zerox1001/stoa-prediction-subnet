@@ -130,30 +130,41 @@ def _fetch_coinbase_closes(asset: str, before_ts: float, limit: int) -> list[flo
     return [b[4] for b in _fetch_coinbase_ohlcv(asset, before_ts, limit)]
 
 
-def fetch_closed_hourly_ohlcv(
+def fetch_closed_hourly_ohlcv_with_source(
     asset: str,
     before_ts: float,
     limit: int = TRAIN_BARS,
-) -> list[tuple[int, float, float, float, float, float]]:
+) -> tuple[list[tuple[int, float, float, float, float, float]], str]:
     """
     Fetch closed 1h OHLCV bars strictly prior to `before_ts` (no future data).
-    Tries Binance first, then falls back to Kraken and Coinbase (works from US IPs).
+    Tries Binance first, then Coinbase (full 1,000+ bar history from US IPs), then Kraken.
+    Returns (bars, source_name).
     """
     last_err: Exception | None = None
     for name, fn in (
         ("binance", _fetch_binance_ohlcv),
-        ("kraken", _fetch_kraken_ohlcv),
         ("coinbase", _fetch_coinbase_ohlcv),
+        ("kraken", _fetch_kraken_ohlcv),
     ):
         try:
             bars = fn(asset, before_ts, limit)
             if len(bars) >= VOL_LOOKBACK_HOURS + 1:
-                return bars
+                return bars, name
             raise RuntimeError(f"{name} returned only {len(bars)} closed bars")
         except Exception as e:
             last_err = e
             log.warning("[miner] %s fetch failed for %s: %s", name, asset, e)
     raise RuntimeError(f"All candle sources failed for {asset}: {last_err}")
+
+
+def fetch_closed_hourly_ohlcv(
+    asset: str,
+    before_ts: float,
+    limit: int = TRAIN_BARS,
+) -> list[tuple[int, float, float, float, float, float]]:
+    """Fetch closed 1h OHLCV bars strictly prior to `before_ts`."""
+    bars, _ = fetch_closed_hourly_ohlcv_with_source(asset, before_ts=before_ts, limit=limit)
+    return bars
 
 
 def fetch_closed_hourly_closes(asset: str, before_ts: float, limit: int = TRAIN_BARS) -> list[float]:
@@ -292,14 +303,19 @@ def forecast_high_vol(
     cache = STATE["model_cache"].get(asset)
 
     if cache is None or (now - cache["fitted_at"]) >= REFIT_INTERVAL_SECONDS:
-        bars = fetch_fn(asset, before_ts=causal_cutoff, limit=TRAIN_BARS)
+        if fetcher is None:
+            bars, source_name = fetch_closed_hourly_ohlcv_with_source(asset, before_ts=causal_cutoff, limit=TRAIN_BARS)
+        else:
+            bars = fetch_fn(asset, before_ts=causal_cutoff, limit=TRAIN_BARS)
+            source_name = "custom"
         if bars and not isinstance(bars[0], (tuple, list)):
             # Backward-compatible fallback if a caller passes a closes-only fetcher
             weights = fit_vol_logreg(bars, lookback=VOL_LOOKBACK_HOURS, horizon_gap=HORIZON_GAP_HOURS)
-            STATE["model_cache"][asset] = {"weights": weights, "fitted_at": now, "mode": "closes"}
+            STATE["model_cache"][asset] = {"weights": weights, "fitted_at": now, "mode": "closes", "source": source_name, "train_bars": len(bars)}
         else:
             weights = fit_ohlcv_logreg(bars, lookback=VOL_LOOKBACK_HOURS, horizon_gap=HORIZON_GAP_HOURS)
-            STATE["model_cache"][asset] = {"weights": weights, "fitted_at": now, "mode": "ohlcv"}
+            STATE["model_cache"][asset] = {"weights": weights, "fitted_at": now, "mode": "ohlcv", "source": source_name, "train_bars": len(bars)}
+        log.info("[miner] trained %s model on source=%s bars=%d", asset, source_name, len(bars))
     else:
         bars = fetch_fn(asset, before_ts=causal_cutoff, limit=VOL_LOOKBACK_HOURS + 5)
         weights = cache["weights"]

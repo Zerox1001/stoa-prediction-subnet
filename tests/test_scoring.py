@@ -656,3 +656,45 @@ def test_ohlcv_9feat_training_and_live_parity():
     assert live_feats[7] == pytest.approx((7.0 + 1.0) / (7.0 + 2.0) - 0.5, abs=1e-9)
     # Index 8: is_weekend - 0.2857 must reflect Saturday (target_ts), NOT Friday (cutoff_ts)!
     assert live_feats[8] == pytest.approx(1.0 - 0.2857, abs=1e-9)
+
+
+def test_miner_source_fallback_order_binance_coinbase_kraken(monkeypatch):
+    """Miner candle fetcher must try Binance first, then Coinbase, then Kraken."""
+    from neurons import miner as miner_mod
+
+    dummy_bars = [(1798000000 + i * 3600, 100.0, 101.0, 99.0, 100.5, 10.0) for i in range(VOL_LOOKBACK_HOURS + 5)]
+    calls = []
+
+    def fail_binance(asset, before_ts, limit):
+        calls.append("binance")
+        raise RuntimeError("451 Client Error")
+
+    def ok_coinbase(asset, before_ts, limit):
+        calls.append("coinbase")
+        return dummy_bars
+
+    def ok_kraken(asset, before_ts, limit):
+        calls.append("kraken")
+        return dummy_bars
+
+    monkeypatch.setattr(miner_mod, "_fetch_binance_ohlcv", fail_binance)
+    monkeypatch.setattr(miner_mod, "_fetch_coinbase_ohlcv", ok_coinbase)
+    monkeypatch.setattr(miner_mod, "_fetch_kraken_ohlcv", ok_kraken)
+
+    bars, src = miner_mod.fetch_closed_hourly_ohlcv_with_source("BTCUSDT", 1798500000, limit=1000)
+    assert src == "coinbase"
+    assert len(bars) == len(dummy_bars)
+    assert calls == ["binance", "coinbase"]
+
+    # If Coinbase also fails, must fall back to Kraken third
+    calls.clear()
+
+    def fail_coinbase(asset, before_ts, limit):
+        calls.append("coinbase")
+        raise RuntimeError("coinbase timeout")
+
+    monkeypatch.setattr(miner_mod, "_fetch_coinbase_ohlcv", fail_coinbase)
+    bars2, src2 = miner_mod.fetch_closed_hourly_ohlcv_with_source("BTCUSDT", 1798500000, limit=1000)
+    assert src2 == "kraken"
+    assert len(bars2) == len(dummy_bars)
+    assert calls == ["binance", "coinbase", "kraken"]
