@@ -3,7 +3,7 @@
 Starts:
   1. neurons.miner        on 0.0.0.0:<SERVER_PORT> with --serve-axon (--external-ip <EXTERNAL_IP>)
   2. neurons.camper_miner on 127.0.0.1:8092
-  3. neurons.validator    with --state-file validator_state_v3.json --api-port 8090
+  3. neurons.validator    with --state-file validator_state_v4.json --api-port 8090
 
 Required uploaded files under <WALLET_PATH>/owner/ (testnet-only hotkeys, NEVER upload coldkey private file):
   - coldkeypub.txt
@@ -28,7 +28,7 @@ EXTERNAL_IP = os.environ.get("EXTERNAL_IP", "142.0.198.228")
 PUBLIC_PORT = os.environ.get("SERVER_PORT", "30808")
 CAMPER_PORT = os.environ.get("CAMPER_PORT", "8092")
 API_PORT = os.environ.get("API_PORT", "8090")
-STATE_FILE = os.environ.get("STATE_FILE", "validator_state_v3.json")
+STATE_FILE = os.environ.get("STATE_FILE", "validator_state_v4.json")
 
 VAL_HK = "5DtTrn5hgmUeATuF5zWWvokvjqxttNVhkxPFRSfP53tVvwcF"
 MINER_HK = "5DetueuWWqWcxdyXNzmnQnSM9Qb1ss6NwU7guKh2EUdxKJZg"
