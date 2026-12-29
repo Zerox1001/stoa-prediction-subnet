@@ -111,9 +111,11 @@ def test_logreg_fit_and_predict_bounds():
 
 
 def test_baseline_relative_scoring_and_copier_zero():
-    # Build past 168 returns where last hour is high and same-hour-of-day is mostly high
+    # Build past 168 returns (ending at cutoff = hour_start - 3600) where last known hour is high
+    # and target-hour-of-day (offset = HORIZON_GAP_HOURS = 1) is mostly high
+    from template.scoring import HORIZON_GAP_HOURS
     past = [0.005] * VOL_LOOKBACK_HOURS
-    for idx in range(0, VOL_LOOKBACK_HOURS, 24):
+    for idx in range(HORIZON_GAP_HOURS, VOL_LOOKBACK_HOURS, 24):
         past[idx] = 0.020
     past[-1] = 0.025
     p_base = causal_baseline_prob(past)
@@ -154,7 +156,7 @@ def test_validator_burns_to_owner_uid_and_logs_verifiable_round(monkeypatch, tmp
     v.last_round_hour = {}
 
     now = time.time()
-    past_168 = [0.01] * VOL_LOOKBACK_HOURS
+    past_169 = [0.01] * (VOL_LOOKBACK_HOURS + 1)
     v.pending = {
         "round-burn-audit": {
             "asset": "BTCUSDT",
@@ -171,9 +173,9 @@ def test_validator_burns_to_owner_uid_and_logs_verifiable_round(monkeypatch, tmp
     }
     v.subtensor = SimpleNamespace(read=lambda name, **kw: fake_mg)
 
-    fake_oracle = lambda asset, hour_start, exchanges=("binance", "coinbase", "kraken"): (
+    fake_oracle = lambda asset, hour_start, exchanges=("binance", "coinbase", "kraken"), horizon_gap=0: (
         0.02,
-        past_168,
+        past_169 if horizon_gap > 0 else past_169[-VOL_LOOKBACK_HOURS:],
         ("binance", "kraken"),
     )
     monkeypatch.setattr(val_mod, "get_hourly_volatility_series", fake_oracle)
@@ -183,7 +185,7 @@ def test_validator_burns_to_owner_uid_and_logs_verifiable_round(monkeypatch, tmp
 
     asyncio.run(v._resolve_and_score())
 
-    expected_p_base = causal_baseline_prob(past_168)
+    expected_p_base = causal_baseline_prob(past_169[:VOL_LOOKBACK_HOURS])
     assert v.rolling_score["hk_m1"] == pytest.approx(EMA_ALPHA * brier_skill_score(0.70, True, baseline_prob=expected_p_base))
     assert v.rolling_score["hk_m1"] < WEIGHT_MARGIN
 
@@ -316,3 +318,158 @@ def test_bad_baseline_camper_still_gets_zero_weight_and_forecast_fallback():
     assert ens["mode"] == "baseline_fallback"
     assert ens["weighted_miners"] == 0
     assert ens["ensemble_prob_high_vol"] == 0.6123
+
+
+def test_cutoff_blocks_post_cutoff_candles_for_baseline_and_miner():
+    """Mutating any candle closing AFTER info_cutoff_ts (hour_start - 3600) must NOT change
+    either the validator's baseline or the miner's live forecast."""
+    import math
+    from neurons import miner as miner_mod
+    from template.scoring import HORIZON_GAP_HOURS, extract_vol_features, info_cutoff_ts
+
+    hour_start = 1798500000  # divisible by 3600
+    cutoff = info_cutoff_ts(hour_start, HORIZON_GAP_HOURS)
+    assert cutoff == hour_start - 3600
+
+    # Build 300 closed hourly candles: open_ts from hour_start - 300*3600 up to hour_start - 3600
+    # Candle with open_ts = hour_start - 3600 closes at hour_start (AFTER cutoff!).
+    base_candles = {}
+    price = 100.0
+    for i in range(300):
+        open_ts = hour_start - (300 - i) * 3600
+        # Deterministic varying returns
+        step = 0.002 + 0.004 * ((i % 24) == 14) + 0.001 * (i % 5)
+        price *= math.exp(step if i % 2 == 0 else -step)
+        base_candles[open_ts] = price
+
+    mutated_candles = dict(base_candles)
+    # Extreme 50x spike on the post-cutoff candle [hour_start - 3600, hour_start]
+    mutated_candles[hour_start - 3600] = base_candles[hour_start - 3600] * 50.0
+
+    def make_fetcher(cmap):
+        def _fetch(asset, before_ts, limit):
+            # Only candles with close_ts = open_ts + 3600 <= before_ts
+            ordered = [cmap[t] for t in sorted(cmap) if t + 3600 <= int(before_ts)]
+            return ordered[-limit:]
+        return _fetch
+
+    # 1. Miner forecast must be 100% invariant to post-cutoff candle even when queried at hour_start - 60
+    miner_mod.STATE["model_cache"].clear()
+    p_clean = miner_mod.forecast_high_vol(
+        "BTCUSDT", hour_start, now_ts=hour_start - 60, fetcher=make_fetcher(base_candles)
+    )
+    miner_mod.STATE["model_cache"].clear()
+    p_mutated = miner_mod.forecast_high_vol(
+        "BTCUSDT", hour_start, now_ts=hour_start - 60, fetcher=make_fetcher(mutated_candles)
+    )
+    assert p_clean == p_mutated
+
+    # 2. Validator baseline using past_rets[:VOL_LOOKBACK_HOURS] (horizon_gap=1) must also be 100% invariant
+    def past_rets_from(cmap):
+        # 169 past returns: closes from hour_start - 170*3600 .. hour_start - 3600 (170 closes -> 169 returns)
+        req = [hour_start - (170 - i) * 3600 for i in range(170)]
+        return compute_abs_log_returns([cmap[t] for t in req])
+
+    r_clean = past_rets_from(base_candles)
+    r_mutated = past_rets_from(mutated_candles)
+    assert len(r_clean) == VOL_LOOKBACK_HOURS + HORIZON_GAP_HOURS
+    # The last element (post-cutoff hour) changed drastically, but [:168] (pre-cutoff) is untouched
+    assert r_clean[-1] != r_mutated[-1]
+    base_clean = causal_baseline_prob(r_clean[:VOL_LOOKBACK_HOURS], horizon_gap=HORIZON_GAP_HOURS)
+    base_mutated = causal_baseline_prob(r_mutated[:VOL_LOOKBACK_HOURS], horizon_gap=HORIZON_GAP_HOURS)
+    assert base_clean == base_mutated
+
+
+def test_training_and_live_features_match_at_cutoff():
+    """Features constructed during training for target hour t must exactly match live
+    features fetched strictly before info_cutoff_ts, and hod_rate must target hour t (not t-1)."""
+    import math
+    from template.scoring import HORIZON_GAP_HOURS, extract_vol_features, info_cutoff_ts
+
+    # Create 220 hourly closes where ONLY hours with (idx % 24 == 7) have huge volatility
+    closes = [100.0]
+    for i in range(220):
+        ret = 0.05 if (i % 24 == 7) else 0.001
+        closes.append(closes[-1] * math.exp(ret))
+    rets = compute_abs_log_returns(closes)
+
+    # Pick a target index t with t % 24 == 7 (high-vol UTC hour)
+    t = 199  # 199 % 24 == 7
+    assert t % 24 == 7
+    gap = HORIZON_GAP_HOURS
+
+    # Training slice for target t: past_at_cutoff = rets[t - 168 - gap : t - gap]
+    train_past = rets[t - VOL_LOOKBACK_HOURS - gap : t - gap]
+    train_feats = extract_vol_features(train_past, lookback=VOL_LOOKBACK_HOURS, horizon_gap=gap)
+
+    # Live slice at cutoff_ts = hour_start - 3600: closes strictly up to index (t - gap) inclusive
+    # (since rets[k] = |log(closes[k+1]/closes[k])|, returns up to rets[t - gap - 1] need closes[:t - gap + 1])
+    live_closes = closes[: t - gap + 1]
+    live_rets = compute_abs_log_returns(live_closes)
+    live_feats = extract_vol_features(live_rets, lookback=VOL_LOOKBACK_HOURS, horizon_gap=gap)
+
+    assert len(train_feats) == len(live_feats) == 5
+    for a, b in zip(train_feats, live_feats):
+        assert a == pytest.approx(b, abs=1e-12)
+
+    # Verify hod_rate feature (index 4 = hod_rate - 0.5) sees ALL 7 spikes at hour t (7+1)/(7+2) - 0.5 = +0.3889
+    expected_hod = (7.0 + 1.0) / (7.0 + 2.0) - 0.5
+    assert live_feats[4] == pytest.approx(expected_hod, abs=1e-9)
+
+    # And for t+1 (quiet hour, (t+1)%24 == 8), hod_rate must be LOW: (0+1)/(7+2) - 0.5 = -0.3889
+    t_quiet = t + 1
+    quiet_past = rets[t_quiet - VOL_LOOKBACK_HOURS - gap : t_quiet - gap]
+    quiet_feats = extract_vol_features(quiet_past, lookback=VOL_LOOKBACK_HOURS, horizon_gap=gap)
+    assert quiet_feats[4] == pytest.approx((0.0 + 1.0) / (7.0 + 2.0) - 0.5, abs=1e-9)
+
+
+def test_verify_supports_both_old_and_new_cutoff_rules():
+    """verify.verify_record must verify legacy records (horizon_gap=0) and new records (horizon_gap=1)."""
+    from verify import verify_record
+    from template.scoring import HORIZON_GAP_HOURS, info_cutoff_ts
+
+    # Deterministic 169 past returns + 1 target return
+    past_169 = [0.002 + 0.0001 * (i % 13) for i in range(169)]
+    next_ret = 0.015  # clearly high_vol=True
+
+    def mock_oracle(asset, hour_start, exchanges=(), horizon_gap=0):
+        if horizon_gap > 0:
+            return next_ret, past_169, tuple(exchanges)
+        return next_ret, past_169[-VOL_LOOKBACK_HOURS:], tuple(exchanges)
+
+    hour_start = 1798500000
+    # 1. Old-rule record (no horizon_gap_hours)
+    p_base_old = causal_baseline_prob(past_169[-VOL_LOOKBACK_HOURS:], horizon_gap=0)
+    old_rec = {
+        "round_id": "old-1",
+        "asset": "BTCUSDT",
+        "hour_start_ts": hour_start,
+        "resolve_at": hour_start + 3600,
+        "sources": ["coinbase", "kraken"],
+        "outcome": True,
+        "baseline_prob": round(p_base_old, 6),
+        "predictions": {"hk1": 0.60},
+        "scores": {"hk1": round(brier_skill_score(0.60, True, p_base_old), 6)},
+        "scores_05": {"hk1": round(brier_skill_score(0.60, True, 0.5), 6)},
+    }
+    ok_old, errs_old = verify_record(old_rec, oracle_fn=mock_oracle)
+    assert ok_old, errs_old
+
+    # 2. New-rule record (horizon_gap_hours=1)
+    p_base_new = causal_baseline_prob(past_169[:VOL_LOOKBACK_HOURS], horizon_gap=HORIZON_GAP_HOURS)
+    new_rec = {
+        "round_id": "new-1",
+        "asset": "BTCUSDT",
+        "hour_start_ts": hour_start,
+        "cutoff_ts": info_cutoff_ts(hour_start, HORIZON_GAP_HOURS),
+        "horizon_gap_hours": HORIZON_GAP_HOURS,
+        "resolve_at": hour_start + 3600,
+        "sources": ["coinbase", "kraken"],
+        "outcome": True,
+        "baseline_prob": round(p_base_new, 6),
+        "predictions": {"hk1": 0.60},
+        "scores": {"hk1": round(brier_skill_score(0.60, True, p_base_new), 6)},
+        "scores_05": {"hk1": round(brier_skill_score(0.60, True, 0.5), 6)},
+    }
+    ok_new, errs_new = verify_record(new_rec, oracle_fn=mock_oracle)
+    assert ok_new, errs_new

@@ -13,7 +13,12 @@ import sys
 from typing import Callable
 
 from neurons.validator import get_hourly_volatility_series
-from template.scoring import brier_skill_score, causal_baseline_prob, volatility_label
+from template.scoring import (
+    VOL_LOOKBACK_HOURS,
+    brier_skill_score,
+    causal_baseline_prob,
+    volatility_label,
+)
 
 DEFAULT_TOL = 1e-4
 
@@ -31,12 +36,22 @@ def verify_record(
     asset = record["asset"]
     hour_start = int(record["hour_start_ts"])
     sources = tuple(record.get("sources") or ("binance", "coinbase", "kraken"))
+    # Backward-compatible: old records have no horizon_gap_hours (0); new records set horizon_gap_hours=1
+    horizon_gap = int(record.get("horizon_gap_hours", 0))
 
-    next_ret, past_168, used_sources = oracle_fn(asset, hour_start, exchanges=sources)
+    if horizon_gap > 0:
+        next_ret, past_rets, used_sources = oracle_fn(
+            asset, hour_start, exchanges=sources, horizon_gap=horizon_gap
+        )
+    else:
+        next_ret, past_rets, used_sources = oracle_fn(asset, hour_start, exchanges=sources)
     if set(used_sources) != set(sources):
         errors.append(f"sources mismatch: recorded={list(sources)} fetched={list(used_sources)}")
 
-    expected_outcome = volatility_label(next_ret, past_168)
+    past_label = past_rets[-VOL_LOOKBACK_HOURS:]
+    past_cutoff = past_rets[:VOL_LOOKBACK_HOURS]
+
+    expected_outcome = volatility_label(next_ret, past_label)
     if expected_outcome is None:
         errors.append("recomputed outcome is an exact tie (None), expected bool")
         return False, errors
@@ -44,7 +59,7 @@ def verify_record(
     if bool(record["outcome"]) != expected_outcome:
         errors.append(f"outcome mismatch: recorded={record['outcome']} recomputed={expected_outcome}")
 
-    expected_base = causal_baseline_prob(past_168)
+    expected_base = causal_baseline_prob(past_cutoff, horizon_gap=horizon_gap)
     recorded_base = float(record["baseline_prob"])
     if abs(recorded_base - expected_base) > tol:
         errors.append(f"baseline_prob mismatch: recorded={recorded_base:.6f} recomputed={expected_base:.6f}")

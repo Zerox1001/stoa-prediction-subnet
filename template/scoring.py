@@ -12,21 +12,28 @@ import numpy as np
 EMA_ALPHA = 0.002
 WEIGHT_MARGIN = 0.004
 VOL_LOOKBACK_HOURS = 168
+HORIZON_GAP_HOURS = 1  # rounds issue ~1h before hour_start; cutoff = hour_start - 3600
 CLUSTER_EPS = 0.015
 CLUSTER_MIN_OVERLAP = 10
 CLUSTER_WINDOW = 50
 
 
+def info_cutoff_ts(hour_start_ts: float, horizon_gap: int = HORIZON_GAP_HOURS) -> int:
+    """Single information cutoff (UTC seconds) shared by miner features, training, and baseline."""
+    return int(hour_start_ts) - int(horizon_gap) * 3600
+
+
 def causal_baseline_prob(
     past_abs_returns: Sequence[float],
     lookback: int = VOL_LOOKBACK_HOURS,
+    horizon_gap: int = HORIZON_GAP_HOURS,
 ) -> float:
     """
     Simple strictly causal baseline forecast computed by the validator from
-    the past `lookback` (168) hourly |log returns| alone:
-      - last_high: 1.0 if most recent closed hour > 7d median else 0.0
-      - hod_rate:  Laplace-smoothed rate at the same UTC hour over past 7 days
-                   (indices 0, 24, 48, 72, 96, 120, 144 of the 168h window)
+    the `lookback` (168) hourly |log returns| strictly before `info_cutoff_ts`:
+      - last_high: 1.0 if last known closed hour (at cutoff) > 7d median else 0.0
+      - hod_rate:  Laplace-smoothed rate at the TARGET UTC hour over the past 7 days
+                   (offset `horizon_gap % 24` in the 168h window ending at cutoff)
     """
     if len(past_abs_returns) < lookback:
         raise ValueError(f"Need at least {lookback} past returns, got {len(past_abs_returns)}")
@@ -35,7 +42,8 @@ def causal_baseline_prob(
     if med <= 0.0:
         return 0.50
     last_high = 1.0 if window[-1] > med else 0.0
-    same_hod = window[0::24]
+    hod_offset = int(horizon_gap) % 24
+    same_hod = window[hod_offset::24]
     hod_hits = sum(1.0 for v in same_hod if v > med)
     hod_rate = (hod_hits + 1.0) / (len(same_hod) + 2.0)
     p = 0.50 + 0.12 * (last_high - 0.50) + 0.35 * (hod_rate - 0.50)
@@ -106,10 +114,13 @@ def volatility_label(
 def extract_vol_features(
     past_abs_returns: Sequence[float],
     lookback: int = VOL_LOOKBACK_HOURS,
+    horizon_gap: int = HORIZON_GAP_HOURS,
 ) -> list[float]:
     """
-    Strictly causal 5-feature vector from the past `lookback` hourly |log returns|:
+    Strictly causal 5-feature vector from the `lookback` hourly |log returns|
+    ending at `info_cutoff_ts` (`horizon_gap` hours before `hour_start_ts`):
       [1.0, log1p(vol_1h/med), log1p(mean_6h/med), log1p(mean_24h/med), hod_rate - 0.5]
+    where `hod_rate` always refers to the TARGET UTC hour (`window[horizon_gap % 24 :: 24]`).
     """
     if len(past_abs_returns) < lookback:
         raise ValueError(f"Need at least {lookback} past returns, got {len(past_abs_returns)}")
@@ -120,7 +131,8 @@ def extract_vol_features(
     r1 = window[-1] / med
     r6 = (sum(window[-6:]) / 6.0) / med
     r24 = (sum(window[-24:]) / 24.0) / med
-    same_hod = window[0::24]
+    hod_offset = int(horizon_gap) % 24
+    same_hod = window[hod_offset::24]
     hod_rate = (sum(1.0 for v in same_hod if v > med) + 1.0) / (len(same_hod) + 2.0)
     return [1.0, math.log1p(r1), math.log1p(r6), math.log1p(r24), hod_rate - 0.5]
 
@@ -130,23 +142,28 @@ def fit_vol_logreg(
     lookback: int = VOL_LOOKBACK_HOURS,
     lr: float = 0.2,
     steps: int = 150,
+    horizon_gap: int = HORIZON_GAP_HOURS,
 ) -> list[float]:
     """
-    Fit causal logistic regression weights on historical hourly closes.
-    Every training row uses only returns strictly prior to the target hour.
+    Fit causal logistic regression weights on historical hourly closes for the
+    exact live horizon: for each target return `rets[t]`, features use ONLY
+    returns strictly prior to `t - horizon_gap` (last known candle ends
+    `horizon_gap` hours before target `t` starts) and `hod_rate` targets hour `t`.
     """
     rets = compute_abs_log_returns(closes)
+    gap = int(horizon_gap)
     X_rows = []
     y_rows = []
-    for t in range(lookback, len(rets)):
-        past = rets[t - lookback : t]
-        lbl = volatility_label(rets[t], past, lookback=lookback)
+    for t in range(lookback + gap, len(rets)):
+        past_for_label = rets[t - lookback : t]
+        lbl = volatility_label(rets[t], past_for_label, lookback=lookback)
         if lbl is None:
             continue
-        X_rows.append(extract_vol_features(past, lookback=lookback))
+        past_at_cutoff = rets[t - lookback - gap : t - gap]
+        X_rows.append(extract_vol_features(past_at_cutoff, lookback=lookback, horizon_gap=gap))
         y_rows.append(1.0 if lbl else 0.0)
     if len(X_rows) < 20:
-        return [0.0, 0.0, 0.0, 0.0]
+        return [0.0, 0.0, 0.0, 0.0, 0.0]
 
     X = np.array(X_rows, dtype=np.float64)
     y = np.array(y_rows, dtype=np.float64)
@@ -162,9 +179,10 @@ def predict_vol_prob(
     past_abs_returns: Sequence[float],
     weights: Sequence[float],
     lookback: int = VOL_LOOKBACK_HOURS,
+    horizon_gap: int = HORIZON_GAP_HOURS,
 ) -> float:
     """Predict calibrated P(next hour |log return| > 7d median) bounded in [0.05, 0.95]."""
-    feats = extract_vol_features(past_abs_returns, lookback=lookback)
+    feats = extract_vol_features(past_abs_returns, lookback=lookback, horizon_gap=horizon_gap)
     z = sum(f * w for f, w in zip(feats, weights))
     z = max(-20.0, min(20.0, z))
     p = 1.0 / (1.0 + math.exp(-z))

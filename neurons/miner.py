@@ -18,9 +18,11 @@ from fastapi import FastAPI, HTTPException, Request
 
 from template.protocol import PredictionRequest, PredictionResponse
 from template.scoring import (
+    HORIZON_GAP_HOURS,
     VOL_LOOKBACK_HOURS,
     compute_abs_log_returns,
     fit_vol_logreg,
+    info_cutoff_ts,
     predict_vol_prob,
 )
 
@@ -123,25 +125,35 @@ def fetch_closed_hourly_closes(asset: str, before_ts: float, limit: int = TRAIN_
     raise RuntimeError(f"All candle sources failed for {asset}: {last_err}")
 
 
-def forecast_high_vol(asset: str, hour_start_ts: float) -> float:
-    """Strictly causal logistic-regression forecast for [hour_start_ts, hour_start_ts + 3600]."""
-    now = time.time()
-    # Never fetch candles at or after hour_start_ts
-    causal_cutoff = min(now, hour_start_ts)
+def forecast_high_vol(
+    asset: str,
+    hour_start_ts: float,
+    now_ts: float | None = None,
+    fetcher=None,
+) -> float:
+    """Strictly causal logistic-regression forecast for [hour_start_ts, hour_start_ts + 3600].
+
+    Uses the single information cutoff `cutoff_ts = info_cutoff_ts(hour_start_ts)`
+    (`hour_start_ts - 3600`), so the last known closed candle ends 1 hour before
+    `hour_start_ts` — matching both training (`fit_vol_logreg`) and validator baseline.
+    """
+    now = time.time() if now_ts is None else float(now_ts)
+    causal_cutoff = min(now, float(info_cutoff_ts(hour_start_ts, HORIZON_GAP_HOURS)))
+    fetch_fn = fetch_closed_hourly_closes if fetcher is None else fetcher
     cache = STATE["model_cache"].get(asset)
 
     if cache is None or (now - cache["fitted_at"]) >= REFIT_INTERVAL_SECONDS:
-        closes = fetch_closed_hourly_closes(asset, before_ts=causal_cutoff, limit=TRAIN_BARS)
-        weights = fit_vol_logreg(closes, lookback=VOL_LOOKBACK_HOURS)
+        closes = fetch_fn(asset, before_ts=causal_cutoff, limit=TRAIN_BARS)
+        weights = fit_vol_logreg(closes, lookback=VOL_LOOKBACK_HOURS, horizon_gap=HORIZON_GAP_HOURS)
         STATE["model_cache"][asset] = {"weights": weights, "fitted_at": now}
     else:
-        closes = fetch_closed_hourly_closes(asset, before_ts=causal_cutoff, limit=VOL_LOOKBACK_HOURS + 5)
+        closes = fetch_fn(asset, before_ts=causal_cutoff, limit=VOL_LOOKBACK_HOURS + 5)
         weights = cache["weights"]
 
     rets = compute_abs_log_returns(closes)
     if len(rets) < VOL_LOOKBACK_HOURS:
         return 0.50
-    return predict_vol_prob(rets, weights, lookback=VOL_LOOKBACK_HOURS)
+    return predict_vol_prob(rets, weights, lookback=VOL_LOOKBACK_HOURS, horizon_gap=HORIZON_GAP_HOURS)
 
 
 @app.get("/health")

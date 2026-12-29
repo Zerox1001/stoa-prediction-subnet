@@ -36,6 +36,7 @@ from template.protocol import PredictionRequest
 from template.scoring import (
     CLUSTER_WINDOW,
     EMA_ALPHA,
+    HORIZON_GAP_HOURS,
     VOL_LOOKBACK_HOURS,
     WEIGHT_MARGIN,
     brier_skill_score,
@@ -43,6 +44,7 @@ from template.scoring import (
     compute_abs_log_returns,
     compute_weights,
     ensemble_forecast,
+    info_cutoff_ts,
     sanitize_prob,
     volatility_label,
 )
@@ -106,23 +108,29 @@ def get_hourly_volatility_series(
     hour_start_ts: int,
     lookback: int = VOL_LOOKBACK_HOURS,
     exchanges: tuple[str, ...] = ("binance", "coinbase", "kraken"),
+    horizon_gap: int = 0,
 ):
     """
-    Fetch closed hourly closes for `[hour_start_ts - lookback*3600 .. hour_start_ts]`
+    Fetch closed hourly closes for `[hour_start_ts - (lookback + horizon_gap)*3600 .. hour_start_ts]`
     from each exchange. Only exchanges that have ALL required hourly closes
     (including both closes of the target hour) are included, guaranteeing both
     closes of every return come from the same exchange set.
 
-    Returns (next_abs_return, past_168_abs_returns, sources_used).
+    Returns (next_abs_return, past_abs_returns, sources_used), where:
+      - `past_abs_returns` has length `lookback + horizon_gap`
+      - `past_abs_returns[-lookback:]` are the `lookback` returns before `hour_start_ts` (for label)
+      - `past_abs_returns[:lookback]` are the `lookback` returns strictly before `info_cutoff_ts` (for baseline)
     """
     fetchers = {
         "binance": _fetch_binance_hourly,
         "coinbase": _fetch_coinbase_hourly,
         "kraken": _fetch_kraken_hourly,
     }
+    gap = int(horizon_gap)
+    total_past = lookback + gap
     resolve_at = hour_start_ts + HOUR_SECONDS
-    # Fetch lookback + 2 consecutive closes so we get `lookback` past returns + 1 target return
-    required_ts = [hour_start_ts - (lookback + 1 - i) * HOUR_SECONDS for i in range(lookback + 2)]
+    # Fetch total_past + 2 consecutive closes so we get `total_past` past returns + 1 target return
+    required_ts = [hour_start_ts - (total_past + 1 - i) * HOUR_SECONDS for i in range(total_past + 2)]
     per_exchange_returns = []
     sources_used = []
     for name in exchanges:
@@ -130,23 +138,23 @@ def get_hourly_volatility_series(
         if fn is None:
             continue
         try:
-            candle_map = fn(asset, resolve_at, lookback + 6)
+            candle_map = fn(asset, resolve_at, total_past + 6)
             if all(ts in candle_map for ts in required_ts):
                 closes = [candle_map[ts] for ts in required_ts]
                 rets = compute_abs_log_returns(closes)
-                if len(rets) == lookback + 1:
+                if len(rets) == total_past + 1:
                     per_exchange_returns.append(rets)
                     sources_used.append(name)
         except Exception as e:
             log.warning("[oracle] %s failed for %s: %s", name, asset, e)
 
     if not per_exchange_returns:
-        raise RuntimeError(f"No exchange had full {lookback + 2}h close series for {asset}")
+        raise RuntimeError(f"No exchange had full {total_past + 2}h close series for {asset}")
 
     # Median across the same participating exchanges at every hour index
     median_rets = [
         float(statistics.median(series[i] for series in per_exchange_returns))
-        for i in range(lookback + 1)
+        for i in range(total_past + 1)
     ]
     return median_rets[-1], median_rets[:-1], tuple(sources_used)
 
@@ -416,24 +424,29 @@ class PredictionValidator:
             asset = data["asset"]
             hour_start = int(data["hour_start_ts"])
             try:
-                next_ret, past_168, sources = await asyncio.to_thread(
-                    get_hourly_volatility_series, asset, hour_start
+                next_ret, past_rets, sources = await asyncio.to_thread(
+                    get_hourly_volatility_series,
+                    asset,
+                    hour_start,
+                    horizon_gap=HORIZON_GAP_HOURS,
                 )
             except Exception as e:
                 log.warning("deferring resolution for %s: %s", asset, e)
                 continue
 
             del self.pending[rid]
-            is_high_vol = volatility_label(next_ret, past_168)
+            past_label = past_rets[-VOL_LOOKBACK_HOURS:]
+            past_cutoff = past_rets[:VOL_LOOKBACK_HOURS]
+            is_high_vol = volatility_label(next_ret, past_label)
             if is_high_vol is None:
                 log.info("round=%s %s exact tie at median; skipped", rid[:8], asset)
                 continue
 
-            p_base = causal_baseline_prob(past_168)
+            p_base = causal_baseline_prob(past_cutoff, horizon_gap=HORIZON_GAP_HOURS)
             if not hasattr(self, "latest_baseline"):
                 self.latest_baseline = {}
             self.latest_baseline[asset] = p_base
-            med_7d = float(statistics.median(past_168))
+            med_7d = float(statistics.median(past_label))
             preds = data["preds"]
             if not hasattr(self, "pred_history"):
                 self.pred_history = {}
@@ -478,6 +491,8 @@ class PredictionValidator:
                     "round_id": rid,
                     "asset": asset,
                     "hour_start_ts": hour_start,
+                    "cutoff_ts": info_cutoff_ts(hour_start, HORIZON_GAP_HOURS),
+                    "horizon_gap_hours": HORIZON_GAP_HOURS,
                     "resolve_at": int(data["resolve_at"]),
                     "resolved_ts": round(time.time(), 3),
                     "sources": list(sources),
