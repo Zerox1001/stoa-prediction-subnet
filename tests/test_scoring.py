@@ -1,11 +1,14 @@
 """Unit tests importing real code from `template.scoring` and `neurons.validator`."""
 
 import asyncio
+import json
 import math
+import os
 import time
 from types import SimpleNamespace
 import pytest
 import bittensor as bt
+import httpx
 
 from template.scoring import (
     CLUSTER_EPS,
@@ -698,3 +701,257 @@ def test_miner_source_fallback_order_binance_coinbase_kraken(monkeypatch):
     assert src2 == "kraken"
     assert len(bars2) == len(dummy_bars)
     assert calls == ["binance", "coinbase", "kraken"]
+
+
+def _make_forward_validator(tmp_path, hotkeys=("hk_owner", "hk_fast", "hk_slow")):
+    """Minimal validator instance wired for forward()/query tests with no network."""
+    v = PredictionValidator.__new__(PredictionValidator)
+    v.wallet = SimpleNamespace(hotkey=SimpleNamespace(ss58_address="hk_owner"))
+    v.netuid = 794
+    v.network = "test"
+    v.state_file = str(tmp_path / "state.json")
+    v.rounds_log = str(tmp_path / "public_rounds.jsonl")
+    v.rolling_score = {hk: 0.0 for hk in hotkeys}
+    v.rolling_score_05 = {hk: 0.0 for hk in hotkeys}
+    v.last_round_hour = {}
+    v.pending = {}
+    v.asset_idx = 0
+    v.miner_url = None
+    v.miner_urls = {hk: f"http://127.0.0.1:9{idx}" for idx, hk in enumerate(hotkeys) if hk != "hk_owner"}
+    fake_mg = {
+        "owner_hotkey": "hk_owner",
+        "hotkeys": list(hotkeys),
+        "axons": [{"ip": 0, "port": 0}] * len(hotkeys),
+    }
+    v.subtensor = SimpleNamespace(read=lambda name, **kw: fake_mg)
+    return v
+
+
+def test_slow_miner_is_dropped_after_hard_total_timeout(monkeypatch, tmp_path):
+    """A hanging miner must not block the round: it is cut off by the hard total
+    timeout and counted as missing while fast miners are still accepted."""
+    v = _make_forward_validator(tmp_path)
+    monkeypatch.setattr(val_mod, "QUERY_TOTAL_TIMEOUT", 0.2)
+
+    async def fake_sleep(_s):
+        return None
+
+    async def fake_query(client, url, miner_hk, body):
+        req_id = json.loads(body.decode("utf-8"))["request_id"]
+        if miner_hk == "hk_slow":
+            await asyncio.Event().wait()  # hangs far longer than the timeout
+        return {"request_id": req_id, "prob_high_vol": 0.61}
+
+    monkeypatch.setattr(val_mod.asyncio, "sleep", fake_sleep)
+    monkeypatch.setattr(v, "_query_miner", fake_query)
+    monkeypatch.setattr(val_mod, "get_cutoff_baseline_prob", lambda *a, **k: 0.55)
+
+    started = time.monotonic()
+    asyncio.run(v.forward())
+    elapsed = time.monotonic() - started
+
+    assert elapsed < 2.0
+    rd = next(iter(v.pending.values()))
+    assert rd["preds"] == {"hk_fast": 0.61}
+    assert "hk_slow" not in rd["preds"]
+
+
+def test_non_object_miner_response_is_missing_without_aborting_round(monkeypatch, tmp_path):
+    v = _make_forward_validator(tmp_path)
+    monkeypatch.setattr(val_mod, "QUERY_TOTAL_TIMEOUT", 0.2)
+
+    async def fake_query(client, url, miner_hk, body):
+        if miner_hk == "hk_fast":
+            return [1, 2, 3]
+        return {"request_id": json.loads(body.decode("utf-8"))["request_id"], "prob_high_vol": 0.61}
+
+    monkeypatch.setattr(v, "_query_miner", fake_query)
+    preds = asyncio.run(v._query_miners(
+        [
+            {"hotkey": "hk_owner", "axon": None},
+            {"hotkey": "hk_fast", "axon": None},
+            {"hotkey": "hk_slow", "axon": None},
+        ],
+        b'{"request_id":"rid"}',
+        "rid",
+        time.time() + 60,
+    ))
+
+    assert preds == {"hk_slow": 0.61}
+
+
+def test_late_answer_after_hour_start_is_discarded_and_never_queried(monkeypatch, tmp_path):
+    """An answer that arrives at/after hour_start counts as missing, and once
+    hour_start has passed the validator does not query miners at all."""
+    v = _make_forward_validator(tmp_path, hotkeys=("hk_owner", "hk_fast"))
+    clock = {"t": 1000.0}
+    hour_start = 2000.0
+    calls = []
+
+    async def fake_sleep(_s):
+        return None
+
+    async def fake_query(client, url, miner_hk, body):
+        req_id = json.loads(body.decode("utf-8"))["request_id"]
+        calls.append(miner_hk)
+        clock["t"] = hour_start + 1.0  # answer arrives after hour_start
+        return {"request_id": req_id, "prob_high_vol": 0.77}
+
+    monkeypatch.setattr(val_mod.asyncio, "sleep", fake_sleep)
+    monkeypatch.setattr(val_mod, "next_full_hour_ts", lambda now: int(hour_start))
+    monkeypatch.setattr(val_mod.time, "time", lambda: clock["t"])
+    monkeypatch.setattr(v, "_query_miner", fake_query)
+    monkeypatch.setattr(val_mod, "get_cutoff_baseline_prob", lambda *a, **k: 0.55)
+
+    asyncio.run(v.forward())
+    rd = next(iter(v.pending.values()))
+    assert rd["preds"] == {}
+    assert calls == ["hk_fast"]
+
+    preds = asyncio.run(v._query_miners([{"hotkey": "hk_fast", "axon": None}], b"{}", "rid", hour_start))
+    assert preds == {}
+    assert calls == ["hk_fast"]
+
+
+def test_forward_resolves_due_rounds_before_issuing_new_round(monkeypatch, tmp_path):
+    """A due pending round must be scored and logged before the next round is issued."""
+    v = _make_forward_validator(tmp_path, hotkeys=("hk_owner", "hk_fast"))
+    now = time.time()
+    due_hour = int(now // 3600 * 3600) - 3600
+    v.pending = {
+        "due-round": {
+            "asset": "ETHUSDT",
+            "hour_start_ts": due_hour,
+            "resolve_at": due_hour + 3600,
+            "preds": {"hk_fast": 0.70},
+            "active_hks": ["hk_owner", "hk_fast"],
+        }
+    }
+    past_169 = [0.01] * (VOL_LOOKBACK_HOURS + 1)
+
+    def fake_oracle(asset, hour_start, exchanges=("binance", "coinbase", "kraken"), horizon_gap=0):
+        return 0.02, past_169, ("binance",)
+
+    async def fake_sleep(_s):
+        return None
+
+    async def fake_query(client, url, miner_hk, body):
+        # By the time the new round is queried, the due round must already be resolved.
+        assert "due-round" not in v.pending
+        assert len(report_mod.load_rounds(v.rounds_log)) == 1
+        req_id = json.loads(body.decode("utf-8"))["request_id"]
+        return {"request_id": req_id, "prob_high_vol": 0.60}
+
+    monkeypatch.setattr(val_mod.asyncio, "sleep", fake_sleep)
+    monkeypatch.setattr(val_mod, "get_hourly_volatility_series", fake_oracle)
+    monkeypatch.setattr(val_mod, "get_cutoff_baseline_prob", lambda *a, **k: 0.55)
+    monkeypatch.setattr(v, "_query_miner", fake_query)
+    monkeypatch.setattr(bt, "set_weights", lambda **kwargs: "ok")
+
+    asyncio.run(v.forward())
+
+    assert "due-round" not in v.pending
+    assert len(v.pending) == 1
+    assert len(report_mod.load_rounds(v.rounds_log)) == 1
+
+
+def test_late_round_scores_from_own_hour_candles_within_24h(monkeypatch, tmp_path):
+    """A round resolved hours after its hour still scores from the candles of its
+    own hour (not the current hour), instead of expiring after 60s."""
+    from template.scoring import HORIZON_GAP_HOURS
+
+    v = _make_forward_validator(tmp_path, hotkeys=("hk_owner", "hk_fast"))
+    now = time.time()
+    late_hour = int(now // 3600 * 3600) - 5 * 3600  # resolve_at was ~4h ago
+    v.pending = {
+        "late-round": {
+            "asset": "BTCUSDT",
+            "hour_start_ts": late_hour,
+            "resolve_at": late_hour + 3600,
+            "preds": {"hk_fast": 0.70},
+            "active_hks": ["hk_owner", "hk_fast"],
+        }
+    }
+    past_169 = [0.01] * (VOL_LOOKBACK_HOURS + 1)
+    seen = []
+
+    def fake_oracle(asset, hour_start, exchanges=("binance", "coinbase", "kraken"), horizon_gap=0):
+        seen.append((asset, hour_start, horizon_gap))
+        return 0.02, past_169, ("binance",)
+
+    monkeypatch.setattr(val_mod, "get_hourly_volatility_series", fake_oracle)
+    monkeypatch.setattr(bt, "set_weights", lambda **kwargs: "ok")
+
+    asyncio.run(v._resolve_and_score())
+
+    assert seen == [("BTCUSDT", late_hour, HORIZON_GAP_HOURS)]
+    assert v.pending == {}
+    rec = report_mod.load_rounds(v.rounds_log)[0]
+    assert rec["hour_start_ts"] == late_hour
+    assert rec["outcome"] is True
+    assert rec["scores"]["hk_fast"] == pytest.approx(
+        round(brier_skill_score(0.70, True, baseline_prob=rec["baseline_prob"]), 6), abs=1e-5
+    )
+
+
+def test_late_round_stays_pending_without_data_and_expires_after_24h(monkeypatch, tmp_path):
+    """Rounds with unavailable candle data stay pending; rounds >24h past
+    resolve_at are dropped without scoring."""
+    v = _make_forward_validator(tmp_path, hotkeys=("hk_owner", "hk_fast"))
+    now = time.time()
+    fresh_hour = int(now // 3600 * 3600) - 3 * 3600
+    stale_hour = int(now // 3600 * 3600) - 30 * 3600
+    v.pending = {
+        "no-data": {
+            "asset": "BTCUSDT",
+            "hour_start_ts": fresh_hour,
+            "resolve_at": fresh_hour + 3600,
+            "preds": {"hk_fast": 0.60},
+            "active_hks": ["hk_owner", "hk_fast"],
+        },
+        "too-old": {
+            "asset": "ETHUSDT",
+            "hour_start_ts": stale_hour,
+            "resolve_at": stale_hour + 3600,
+            "preds": {"hk_fast": 0.60},
+            "active_hks": ["hk_owner", "hk_fast"],
+        },
+    }
+
+    def failing_oracle(*a, **k):
+        raise RuntimeError("candles unavailable")
+
+    monkeypatch.setattr(val_mod, "get_hourly_volatility_series", failing_oracle)
+    monkeypatch.setattr(bt, "set_weights", lambda **kwargs: "ok")
+
+    asyncio.run(v._resolve_and_score())
+
+    assert "no-data" in v.pending
+    assert "too-old" not in v.pending
+    assert not os.path.exists(v.rounds_log)
+
+
+def test_query_miner_rejects_oversized_response(monkeypatch, tmp_path):
+    """_query_miner must refuse responses above MAX_RESPONSE_BYTES."""
+    v = _make_forward_validator(tmp_path, hotkeys=("hk_owner", "hk_fast"))
+    monkeypatch.setattr(val_mod, "MAX_RESPONSE_BYTES", 256)
+    monkeypatch.setattr(bt.http_auth, "sign", lambda *a, **k: {})
+
+    def handler(request):
+        return httpx.Response(200, json={"request_id": "r", "prob_high_vol": 0.6, "pad": "x" * 2000})
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            return await v._query_miner(client, "http://miner", "hk_fast", b"{}")
+
+    with pytest.raises(ValueError):
+        asyncio.run(run())
+
+    def small_handler(request):
+        return httpx.Response(200, json={"request_id": "r", "prob_high_vol": 0.6})
+
+    async def run_small():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(small_handler)) as client:
+            return await v._query_miner(client, "http://miner", "hk_fast", b"{}")
+
+    assert asyncio.run(run_small())["prob_high_vol"] == 0.6

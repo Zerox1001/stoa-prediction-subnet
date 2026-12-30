@@ -10,10 +10,15 @@ Key properties:
   - Both closes of every hourly return come from the same exchanges (per-exchange
     hourly closes, median across exchanges that cover the full window).
   - Unclipped per-round Brier skill score (strictly proper in expectation).
-  - Long EMA window (EMA_ALPHA = 0.002) and data-backed margin (WEIGHT_MARGIN = 0.006)
+  - Long EMA window (EMA_ALPHA = 0.002) and data-backed margin (WEIGHT_MARGIN = 0.004)
     applied ONLY when converting long-run EMA scores to weights.
   - Missing/invalid responses score 0.0 so dropouts fade instead of freezing.
-  - Rounds >60s past resolve_at are deleted without scoring.
+  - Due rounds are resolved before any new round is issued.
+  - Miners are queried concurrently under a hard total timeout and a response
+    size limit; no query is started and no answer is accepted at/after
+    `hour_start_ts` (late answers count as missing).
+  - Late rounds are scored from the candles of their own hour for up to 24h
+    past `resolve_at`, and stay pending while candle data is unavailable.
   - Pending rounds, rolling_score, and last_round_hour are persisted to disk.
 """
 
@@ -55,7 +60,9 @@ log = logging.getLogger("validator")
 ASSETS = ("BTCUSDT", "ETHUSDT", "SOLUSDT")
 HOUR_SECONDS = 3600
 REQUEST_TIMEOUT = 10.0
-EXPIRE_AFTER_SECONDS = 60
+QUERY_TOTAL_TIMEOUT = 15.0
+MAX_RESPONSE_BYTES = 64 * 1024
+LATE_RESOLUTION_WINDOW_SECONDS = 24 * 3600
 STATE_FILE = "validator_state.json"
 ROUNDS_LOG_FILE = "public_rounds.jsonl"
 
@@ -367,17 +374,99 @@ class PredictionValidator:
             receiver_ss58=miner_hk,
         )
         headers["Content-Type"] = "application/json"
-        r = await client.post(f"{url.rstrip('/')}/predict", content=body, headers=headers, timeout=REQUEST_TIMEOUT)
-        r.raise_for_status()
-        return r.json()
+        async with client.stream(
+            "POST", f"{url.rstrip('/')}/predict", content=body, headers=headers, timeout=REQUEST_TIMEOUT
+        ) as r:
+            r.raise_for_status()
+            content_length = r.headers.get("content-length")
+            if content_length is not None and content_length.isdigit() and int(content_length) > MAX_RESPONSE_BYTES:
+                raise ValueError(f"response too large ({content_length} bytes > {MAX_RESPONSE_BYTES})")
+            chunks = []
+            total = 0
+            async for chunk in r.aiter_bytes():
+                total += len(chunk)
+                if total > MAX_RESPONSE_BYTES:
+                    raise ValueError(f"response exceeded {MAX_RESPONSE_BYTES} bytes")
+                chunks.append(chunk)
+        return json.loads(b"".join(chunks))
+
+    async def _query_miners(
+        self,
+        neurons: list[dict],
+        body: bytes,
+        request_id: str,
+        hour_start: float,
+    ) -> dict[str, float]:
+        """Query every miner concurrently under one hard total timeout bounded by `hour_start`.
+
+        - No request is started once `hour_start` has passed.
+        - Any answer arriving at or after `hour_start` is discarded (counted as missing).
+        - Responses above `MAX_RESPONSE_BYTES` are rejected by `_query_miner`.
+        """
+        now = time.time()
+        if now >= hour_start:
+            log.warning("hour_start=%d already passed; skipping miner queries (all missing)", int(hour_start))
+            return {}
+        total_timeout = min(QUERY_TOTAL_TIMEOUT, max(0.0, hour_start - now))
+
+        async with httpx.AsyncClient() as client:
+
+            async def query_one(n: dict) -> tuple[str, float] | None:
+                hk = n["hotkey"]
+                if hk == self.wallet.hotkey.ss58_address:
+                    return None
+                url = getattr(self, "miner_urls", {}).get(hk) or neuron_url(n["axon"], self.miner_url)
+                if not url:
+                    return None
+                try:
+                    data = await self._query_miner(client, url, hk, body)
+                except Exception as e:
+                    log.debug("miner %s skipped: %s", hk[:8], e)
+                    return None
+                if time.time() >= hour_start:
+                    log.warning(
+                        "miner %s answered at/after hour_start=%d; counted as missing", hk[:8], int(hour_start)
+                    )
+                    return None
+                if not isinstance(data, dict):
+                    log.warning("miner %s returned a non-object response", hk[:8])
+                    return None
+                if data.get("request_id") != request_id:
+                    log.warning("miner %s returned mismatched request_id", hk[:8])
+                    return None
+                try:
+                    return hk, sanitize_prob(data.get("prob_high_vol"))
+                except Exception as e:
+                    log.debug("miner %s returned invalid probability: %s", hk[:8], e)
+                    return None
+
+            tasks = [asyncio.create_task(query_one(n)) for n in neurons]
+            if not tasks:
+                return {}
+            done, pending = await asyncio.wait(tasks, timeout=total_timeout)
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+                log.warning(
+                    "miner query timeout after %.2fs; %d miner(s) counted as missing", total_timeout, len(pending)
+                )
+            preds = {}
+            for task in done:
+                result = task.result()
+                if result is not None:
+                    preds[result[0]] = result[1]
+            return preds
 
     async def forward(self):
         await asyncio.sleep(5)
+        # Always resolve due rounds before issuing anything for the next hour.
+        await self._resolve_and_score()
+
         now = time.time()
         hour_start = next_full_hour_ts(now)
         asset = self._next_due_asset(hour_start)
         if asset is None:
-            await self._resolve_and_score()
             return
 
         resolve_at = hour_start + HOUR_SECONDS
@@ -392,25 +481,7 @@ class PredictionValidator:
 
         neurons, owner_hk = read_metagraph_snapshot(self.subtensor, self.netuid)
         active_hks = [n["hotkey"] for n in neurons]
-        preds = {}
-
-        async with httpx.AsyncClient() as client:
-            for n in neurons:
-                hk = n["hotkey"]
-                if hk == self.wallet.hotkey.ss58_address:
-                    continue
-                url = getattr(self, "miner_urls", {}).get(hk) or neuron_url(n["axon"], self.miner_url)
-                if not url:
-                    continue
-                try:
-                    data = await self._query_miner(client, url, hk, body)
-                    if data.get("request_id") != request_id:
-                        log.warning("miner %s returned mismatched request_id", hk[:8])
-                        continue
-                    p = sanitize_prob(data.get("prob_high_vol"))
-                    preds[hk] = p
-                except Exception as e:
-                    log.debug("miner %s skipped: %s", hk[:8], e)
+        preds = await self._query_miners(neurons, body, request_id, hour_start)
 
         cutoff_ts = info_cutoff_ts(hour_start, HORIZON_GAP_HOURS)
         try:
@@ -465,8 +536,6 @@ class PredictionValidator:
             len(preds),
         )
 
-        await self._resolve_and_score()
-
     async def _resolve_and_score(self):
         now = time.time()
         due_rounds = [rid for rid, data in self.pending.items() if now >= data["resolve_at"]]
@@ -476,8 +545,12 @@ class PredictionValidator:
         any_scored = False
         for rid in due_rounds:
             data = self.pending[rid]
-            if now - data["resolve_at"] > EXPIRE_AFTER_SECONDS:
-                log.warning("round=%s expired (>%ds past resolve_at); deleted", rid[:8], EXPIRE_AFTER_SECONDS)
+            if now - data["resolve_at"] > LATE_RESOLUTION_WINDOW_SECONDS:
+                log.warning(
+                    "round=%s expired (>%ds past resolve_at); deleted without scoring",
+                    rid[:8],
+                    LATE_RESOLUTION_WINDOW_SECONDS,
+                )
                 del self.pending[rid]
                 continue
 
