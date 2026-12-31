@@ -82,7 +82,7 @@ flowchart LR
 - `neurons/miner.py` — Bittensor v11 FastAPI miner using **9-feature causal OHLCV + weekend** logistic regression (`extract_ohlcv_features`), `bt.http_auth.verify`, and `bt.ServeAxon`
 - `neurons/camper_miner.py` — Constant `0.50` camper miner for live adversarial comparison
 - `simulate_local.py` — Standalone 2,000-round baseline-relative harness (with baseline copier & 10× Sybil copies)
-- `tests/test_scoring.py` — Unit tests (`27/27` passing) importing real code from `template.scoring`, `neurons.miner`, `neurons.validator`, and `verify.py`, including the round-lifecycle cases (slow miner, late answer, late resolution, oversized response)
+- `tests/test_scoring.py` - Unit tests (`30` tests; the `22`-test scoring/validator subset including the new skipped-miner warning cases passed locally with import stubs, while the FastAPI/miner tests require the full `requirements.txt` runtime) importing real code from `template.scoring`, `neurons.miner`, `neurons.validator`, and `verify.py`, including skipped-miner warnings and round-lifecycle cases (slow miner, late answer, late resolution, oversized response)
 - `start.sh`, `verify.py`, `report.py`, `rebuild_v3_state.py`, `PITCH.md`, `SETUP_COMMANDS.md`, `SUBMISSION_GUIDE.md`, `watch_slot.py`
 
 ## Quick Local Check
