@@ -67,6 +67,12 @@ STATE_FILE = "validator_state.json"
 ROUNDS_LOG_FILE = "public_rounds.jsonl"
 
 
+def _miner_label(neuron: dict) -> str:
+    """Short stable miner identifier for skip/timeout warnings: uid=... hk=... ."""
+    hotkey = str(neuron.get("hotkey", "?"))
+    return f"uid={neuron.get('uid', '?')} hk={hotkey[:8]}"
+
+
 def _fetch_binance_hourly(asset: str, resolve_at: int, bars: int) -> dict[int, float]:
     """Return {open_ts_sec: close_price} for closed 1h Binance candles up to resolve_at."""
     end_ms = resolve_at * 1000 - 1
@@ -405,7 +411,11 @@ class PredictionValidator:
         """
         now = time.time()
         if now >= hour_start:
-            log.warning("hour_start=%d already passed; skipping miner queries (all missing)", int(hour_start))
+            log.warning(
+                "hour_start=%d already passed; skipping %d miner queries (all missing)",
+                int(hour_start),
+                len(neurons),
+            )
             return {}
         total_timeout = min(QUERY_TOTAL_TIMEOUT, max(0.0, hour_start - now))
 
@@ -415,41 +425,76 @@ class PredictionValidator:
                 hk = n["hotkey"]
                 if hk == self.wallet.hotkey.ss58_address:
                     return None
+                label = _miner_label(n)
                 url = getattr(self, "miner_urls", {}).get(hk) or neuron_url(n["axon"], self.miner_url)
                 if not url:
+                    log.warning("miner %s skipped: no axon URL configured", label)
                     return None
                 try:
                     data = await self._query_miner(client, url, hk, body)
                 except Exception as e:
-                    log.debug("miner %s skipped: %s", hk[:8], e)
+                    log.warning(
+                        "miner %s skipped: %s: %s (url=%s)",
+                        label,
+                        type(e).__name__,
+                        e,
+                        url,
+                    )
                     return None
                 if time.time() >= hour_start:
                     log.warning(
-                        "miner %s answered at/after hour_start=%d; counted as missing", hk[:8], int(hour_start)
+                        "miner %s answered at/after hour_start=%d; counted as missing",
+                        label,
+                        int(hour_start),
                     )
                     return None
                 if not isinstance(data, dict):
-                    log.warning("miner %s returned a non-object response", hk[:8])
+                    log.warning(
+                        "miner %s returned a non-object response (%s); counted as missing",
+                        label,
+                        type(data).__name__,
+                    )
                     return None
                 if data.get("request_id") != request_id:
-                    log.warning("miner %s returned mismatched request_id", hk[:8])
+                    log.warning(
+                        "miner %s returned mismatched request_id (%r != %r); counted as missing",
+                        label,
+                        data.get("request_id"),
+                        request_id,
+                    )
                     return None
                 try:
                     return hk, sanitize_prob(data.get("prob_high_vol"))
                 except Exception as e:
-                    log.debug("miner %s returned invalid probability: %s", hk[:8], e)
+                    log.warning(
+                        "miner %s returned invalid probability: %s: %s; counted as missing",
+                        label,
+                        type(e).__name__,
+                        e,
+                    )
                     return None
 
             tasks = [asyncio.create_task(query_one(n)) for n in neurons]
+            task_labels = {task: _miner_label(n) for task, n in zip(tasks, neurons)}
             if not tasks:
                 return {}
             done, pending = await asyncio.wait(tasks, timeout=total_timeout)
-            for task in pending:
-                task.cancel()
             if pending:
+                pending_labels = [task_labels[task] for task in pending]
+                for task in pending:
+                    task.cancel()
                 await asyncio.gather(*pending, return_exceptions=True)
+                for label in pending_labels:
+                    log.warning(
+                        "miner %s skipped: timeout after %.2fs total; counted as missing",
+                        label,
+                        total_timeout,
+                    )
                 log.warning(
-                    "miner query timeout after %.2fs; %d miner(s) counted as missing", total_timeout, len(pending)
+                    "miner query timeout after %.2fs; %d miner(s) counted as missing: %s",
+                    total_timeout,
+                    len(pending),
+                    ", ".join(pending_labels),
                 )
             preds = {}
             for task in done:
@@ -481,6 +526,7 @@ class PredictionValidator:
 
         neurons, owner_hk = read_metagraph_snapshot(self.subtensor, self.netuid)
         active_hks = [n["hotkey"] for n in neurons]
+        miner_uids = {n["hotkey"]: n.get("uid") for n in neurons}
         preds = await self._query_miners(neurons, body, request_id, hour_start)
 
         cutoff_ts = info_cutoff_ts(hour_start, HORIZON_GAP_HOURS)
@@ -521,6 +567,7 @@ class PredictionValidator:
             "resolve_at": resolve_at,
             "preds": preds,
             "active_hks": active_hks,
+            "miner_uids": miner_uids,
         }
         self.last_round_hour[asset] = hour_start
         self._save_state()
@@ -587,6 +634,7 @@ class PredictionValidator:
                 self.rolling_score_05 = {}
             round_scores = {}
             round_scores_05 = {}
+            miner_uids = data.get("miner_uids", {})
             for hotkey in data.get("active_hks", list(preds.keys())):
                 if hotkey in preds:
                     score = brier_skill_score(preds[hotkey], is_high_vol, baseline_prob=p_base)
@@ -601,6 +649,14 @@ class PredictionValidator:
                 else:
                     score = 0.0
                     score_05 = 0.0
+                    if hotkey != self.wallet.hotkey.ss58_address:
+                        log.warning(
+                            "miner uid=%s hk=%s missing prediction for round=%s %s; counted as missing (score=0.0)",
+                            miner_uids.get(hotkey, "?"),
+                            hotkey[:8],
+                            rid[:8],
+                            asset,
+                        )
                 prev = self.rolling_score.get(hotkey, 0.0)
                 self.rolling_score[hotkey] = EMA_ALPHA * score + (1.0 - EMA_ALPHA) * prev
                 prev_05 = self.rolling_score_05.get(hotkey, 0.0)

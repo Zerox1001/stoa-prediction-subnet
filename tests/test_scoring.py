@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import logging
 import math
 import os
 import time
@@ -727,11 +728,12 @@ def _make_forward_validator(tmp_path, hotkeys=("hk_owner", "hk_fast", "hk_slow")
     return v
 
 
-def test_slow_miner_is_dropped_after_hard_total_timeout(monkeypatch, tmp_path):
+def test_slow_miner_is_dropped_after_hard_total_timeout(monkeypatch, tmp_path, caplog):
     """A hanging miner must not block the round: it is cut off by the hard total
     timeout and counted as missing while fast miners are still accepted."""
     v = _make_forward_validator(tmp_path)
     monkeypatch.setattr(val_mod, "QUERY_TOTAL_TIMEOUT", 0.2)
+    caplog.set_level(logging.WARNING, logger="validator")
 
     async def fake_sleep(_s):
         return None
@@ -754,6 +756,11 @@ def test_slow_miner_is_dropped_after_hard_total_timeout(monkeypatch, tmp_path):
     rd = next(iter(v.pending.values()))
     assert rd["preds"] == {"hk_fast": 0.61}
     assert "hk_slow" not in rd["preds"]
+    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert any(
+        "uid=2 hk=hk_slow" in msg and "skipped" in msg and "timeout" in msg
+        for msg in warnings
+    ), warnings
 
 
 def test_non_object_miner_response_is_missing_without_aborting_round(monkeypatch, tmp_path):
@@ -811,6 +818,131 @@ def test_late_answer_after_hour_start_is_discarded_and_never_queried(monkeypatch
     preds = asyncio.run(v._query_miners([{"hotkey": "hk_fast", "axon": None}], b"{}", "rid", hour_start))
     assert preds == {}
     assert calls == ["hk_fast"]
+
+
+def test_skipped_miner_exception_is_logged_as_warning_with_error(monkeypatch, tmp_path, caplog):
+    """A miner whose query raises must be skipped with a WARNING naming its UID/hotkey
+    and the exception type/message, while healthy miners still answer."""
+    v = _make_forward_validator(tmp_path, hotkeys=("hk_owner", "hk_fast", "hk_bad"))
+    caplog.set_level(logging.WARNING, logger="validator")
+
+    async def fake_query(client, url, miner_hk, body):
+        req_id = json.loads(body.decode("utf-8"))["request_id"]
+        if miner_hk == "hk_bad":
+            raise ConnectionError("connection refused by 127.0.0.1:92")
+        return {"request_id": req_id, "prob_high_vol": 0.61}
+
+    monkeypatch.setattr(v, "_query_miner", fake_query)
+    neurons = [
+        {"uid": 0, "hotkey": "hk_owner", "axon": None},
+        {"uid": 1, "hotkey": "hk_fast", "axon": None},
+        {"uid": 3, "hotkey": "hk_bad", "axon": None},
+    ]
+    preds = asyncio.run(v._query_miners(neurons, b'{"request_id":"rid"}', "rid", time.time() + 60))
+
+    assert preds == {"hk_fast": 0.61}
+    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert any(
+        "uid=3 hk=hk_bad" in msg
+        and "skipped" in msg
+        and "ConnectionError" in msg
+        and "connection refused by 127.0.0.1:92" in msg
+        for msg in warnings
+    ), warnings
+
+
+def test_skipped_miner_warnings_cover_missing_url_invalid_prob_and_bad_response(monkeypatch, tmp_path, caplog):
+    """Every skipped-miner path logs a WARNING naming the miner and the reason."""
+    v = _make_forward_validator(
+        tmp_path,
+        hotkeys=("hk_owner", "hk_nourl", "hk_badp", "hk_mism", "hk_arr", "hk_ok"),
+    )
+    v.miner_urls.pop("hk_nourl", None)
+    caplog.set_level(logging.WARNING, logger="validator")
+
+    async def fake_query(client, url, miner_hk, body):
+        req_id = json.loads(body.decode("utf-8"))["request_id"]
+        if miner_hk == "hk_badp":
+            return {"request_id": req_id, "prob_high_vol": 1.5}
+        if miner_hk == "hk_mism":
+            return {"request_id": "wrong", "prob_high_vol": 0.5}
+        if miner_hk == "hk_arr":
+            return ["not", "an", "object"]
+        return {"request_id": req_id, "prob_high_vol": 0.61}
+
+    monkeypatch.setattr(v, "_query_miner", fake_query)
+    neurons = [
+        {"uid": 0, "hotkey": "hk_owner", "axon": None},
+        {"uid": 1, "hotkey": "hk_nourl", "axon": None},
+        {"uid": 2, "hotkey": "hk_badp", "axon": None},
+        {"uid": 3, "hotkey": "hk_mism", "axon": None},
+        {"uid": 4, "hotkey": "hk_arr", "axon": None},
+        {"uid": 5, "hotkey": "hk_ok", "axon": None},
+    ]
+    preds = asyncio.run(v._query_miners(neurons, b'{"request_id":"rid"}', "rid", time.time() + 60))
+
+    assert preds == {"hk_ok": 0.61}
+    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert any(
+        "uid=1 hk=hk_nourl" in msg and "no axon URL configured" in msg
+        for msg in warnings
+    ), warnings
+    assert any(
+        "uid=2 hk=hk_badp" in msg
+        and "invalid probability" in msg
+        and "ValueError" in msg
+        and "Invalid probability: 1.5" in msg
+        for msg in warnings
+    ), warnings
+    assert any(
+        "uid=3 hk=hk_mism" in msg
+        and "mismatched request_id" in msg
+        and "'wrong' != 'rid'" in msg
+        for msg in warnings
+    ), warnings
+    assert any(
+        "uid=4 hk=hk_arr" in msg and "non-object response" in msg and "list" in msg
+        for msg in warnings
+    ), warnings
+
+
+def test_missing_prediction_at_resolution_is_logged_as_warning(monkeypatch, tmp_path, caplog):
+    """A skipped miner is counted as missing (score 0.0) at resolution with a
+    WARNING naming its UID/hotkey, round and asset; the owner is not warned."""
+    v = _make_forward_validator(tmp_path, hotkeys=("hk_owner", "hk_fast", "hk_slow"))
+    now = time.time()
+    due_hour = int(now // 3600 * 3600) - 3600
+    v.pending = {
+        "due-round": {
+            "asset": "ETHUSDT",
+            "hour_start_ts": due_hour,
+            "resolve_at": due_hour + 3600,
+            "preds": {"hk_fast": 0.70},
+            "active_hks": ["hk_owner", "hk_fast", "hk_slow"],
+            "miner_uids": {"hk_owner": 0, "hk_fast": 1, "hk_slow": 2},
+        }
+    }
+    past_169 = [0.01] * (VOL_LOOKBACK_HOURS + 1)
+    caplog.set_level(logging.WARNING, logger="validator")
+
+    def fake_oracle(asset, hour_start, exchanges=("binance", "coinbase", "kraken"), horizon_gap=0):
+        return 0.02, past_169, ("binance",)
+
+    monkeypatch.setattr(val_mod, "get_hourly_volatility_series", fake_oracle)
+    monkeypatch.setattr(bt, "set_weights", lambda **kwargs: "ok")
+
+    asyncio.run(v._resolve_and_score())
+
+    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert any(
+        "uid=2 hk=hk_slow" in msg
+        and "missing prediction" in msg
+        and "due-roun" in msg
+        and "ETHUSDT" in msg
+        and "score=0.0" in msg
+        for msg in warnings
+    ), warnings
+    assert not any("hk_owner" in msg and "missing prediction" in msg for msg in warnings), warnings
 
 
 def test_forward_resolves_due_rounds_before_issuing_new_round(monkeypatch, tmp_path):
