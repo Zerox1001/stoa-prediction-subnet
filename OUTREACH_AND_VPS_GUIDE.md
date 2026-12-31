@@ -22,7 +22,7 @@ python -u -m neurons.miner \
 python -u -m neurons.validator \
   --wallet owner --hotkey validator \
   --netuid 794 --network test \
-  --state-file validator_state_v2.json \
+  --state-file validator_state_v4.json \
   --api-port 8090
 ```
 
