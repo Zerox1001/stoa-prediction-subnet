@@ -1,0 +1,891 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Resolved hourly volatility prediction rounds and Brier skill results from the Stoa testnet subnet round log.">
+  <title>Prediction rounds · Stoa</title>
+  <style>
+    :root {
+      color-scheme: light;
+      --bg: #f4f6f5;
+      --surface: #ffffff;
+      --text: #17211d;
+      --muted: #54625c;
+      --line: #d6dfda;
+      --accent: #16604f;
+      --accent-soft: #e4f0eb;
+      --positive: #17624e;
+      --negative: #a04b37;
+      --neutral: #54625c;
+      --focus: #a9582f;
+    }
+
+    * { box-sizing: border-box; }
+
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: "Segoe UI", "Helvetica Neue", Arial, sans-serif;
+      font-size: 15px;
+      line-height: 1.5;
+    }
+
+    button, select { font: inherit; }
+    a { color: var(--accent); }
+    a:focus-visible, button:focus-visible, select:focus-visible {
+      outline: 3px solid var(--focus);
+      outline-offset: 2px;
+    }
+
+    .page {
+      width: min(1180px, calc(100% - 48px));
+      margin: 0 auto;
+    }
+
+    .top {
+      display: flex;
+      align-items: flex-end;
+      justify-content: space-between;
+      gap: 32px;
+      padding: 36px 0 24px;
+      border-bottom: 1px solid var(--line);
+    }
+
+    .eyebrow {
+      margin: 0 0 6px;
+      color: var(--accent);
+      font-size: 12px;
+      font-weight: 700;
+    }
+
+    h1 {
+      margin: 0 0 8px;
+      font-size: 31px;
+      line-height: 1.15;
+      font-weight: 650;
+    }
+
+    .lede {
+      max-width: 720px;
+      margin: 0;
+      color: var(--muted);
+    }
+
+    .update {
+      min-width: 215px;
+      padding-left: 18px;
+      border-left: 3px solid var(--accent);
+    }
+
+    .update-label {
+      display: block;
+      margin-bottom: 2px;
+      color: var(--muted);
+      font-size: 12px;
+      font-weight: 600;
+    }
+
+    .update-time {
+      display: block;
+      font-size: 15px;
+      font-weight: 650;
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+    }
+
+    .update a {
+      display: block;
+      margin-top: 3px;
+      color: var(--muted);
+      font-size: 12px;
+    }
+
+    .status-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      min-height: 52px;
+      border-bottom: 1px solid var(--line);
+    }
+
+    .load-status {
+      margin: 0;
+      color: var(--muted);
+      font-size: 13px;
+    }
+
+    .load-status[data-state="error"] { color: var(--negative); }
+
+    .refresh-button {
+      min-height: 36px;
+      padding: 5px 12px;
+      border: 1px solid #aebbb4;
+      border-radius: 4px;
+      background: var(--surface);
+      color: var(--text);
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+
+    .refresh-button:hover { border-color: var(--accent); color: var(--accent); }
+    .refresh-button:disabled { cursor: wait; opacity: 0.6; }
+
+    .group-block { padding: 20px 0 22px; border-bottom: 1px solid var(--line); }
+
+    .tabs {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+
+    .tab {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      min-height: 38px;
+      padding: 6px 12px;
+      border: 1px solid #aebbb4;
+      border-radius: 4px;
+      background: var(--surface);
+      color: var(--text);
+      font-size: 14px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+
+    .tab:hover { border-color: var(--accent); }
+    .tab[aria-selected="true"] {
+      border-color: var(--accent);
+      background: var(--accent);
+      color: #ffffff;
+    }
+
+    .tab .count {
+      font-size: 12px;
+      font-weight: 650;
+      font-variant-numeric: tabular-nums;
+      opacity: 0.85;
+    }
+
+    .group-desc {
+      margin: 12px 0 0;
+      color: var(--muted);
+      font-size: 13px;
+      max-width: 900px;
+    }
+
+    .section { padding: 24px 0 28px; border-bottom: 1px solid var(--line); }
+
+    .section-head {
+      display: flex;
+      align-items: flex-end;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 8px 24px;
+      margin-bottom: 12px;
+    }
+
+    h2 {
+      margin: 0;
+      font-size: 20px;
+      line-height: 1.25;
+      font-weight: 650;
+    }
+
+    .scope {
+      margin: 0;
+      color: var(--muted);
+      font-size: 13px;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .asset-filter {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      color: var(--muted);
+      font-size: 13px;
+      font-weight: 600;
+    }
+
+    select {
+      min-height: 36px;
+      min-width: 130px;
+      padding: 5px 28px 5px 10px;
+      border: 1px solid #aebbb4;
+      border-radius: 4px;
+      background: var(--surface);
+      color: var(--text);
+    }
+
+    .table-wrap {
+      width: 100%;
+      overflow-x: auto;
+      border: 1px solid var(--line);
+      border-radius: 4px;
+      background: var(--surface);
+    }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      text-align: left;
+    }
+
+    th, td {
+      padding: 9px 12px;
+      border-bottom: 1px solid var(--line);
+      vertical-align: top;
+      font-size: 13.5px;
+    }
+
+    th {
+      background: #ebf0ed;
+      color: #33423c;
+      font-size: 12.5px;
+      font-weight: 650;
+      white-space: nowrap;
+    }
+
+    tbody tr:last-child td { border-bottom: 0; }
+    tbody tr:hover { background: #f8faf9; }
+
+    .num { font-variant-numeric: tabular-nums; white-space: nowrap; }
+    .miner-name { display: block; font-weight: 650; }
+    .miner-meta {
+      display: block;
+      margin-top: 1px;
+      color: var(--muted);
+      font-size: 12px;
+    }
+    .hotkey {
+      font-family: Consolas, "SFMono-Regular", monospace;
+      font-size: 12px;
+      color: var(--muted);
+    }
+
+    .skill-positive { color: var(--positive); font-weight: 700; }
+    .skill-negative { color: var(--negative); font-weight: 700; }
+    .skill-neutral { color: var(--neutral); font-weight: 650; }
+
+    .detail {
+      display: block;
+      color: var(--muted);
+      font-size: 12px;
+      font-weight: 500;
+    }
+
+    .outcome {
+      display: inline-block;
+      min-width: 78px;
+      padding: 2px 7px;
+      border-radius: 3px;
+      font-size: 12px;
+      font-weight: 650;
+      white-space: nowrap;
+    }
+
+    .outcome-high { background: var(--accent-soft); color: #14543f; }
+    .outcome-normal { background: #f0ede9; color: #6b4d3b; }
+
+    .notes {
+      margin: 12px 0 0;
+      padding: 0 0 0 18px;
+      color: var(--muted);
+      font-size: 13px;
+    }
+
+    .notes li { margin-top: 4px; }
+    .notes strong { color: var(--text); font-weight: 650; }
+
+    .empty-cell {
+      padding: 20px 12px;
+      color: var(--muted);
+      text-align: center;
+    }
+
+    .page-footer {
+      display: flex;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 8px 24px;
+      padding: 18px 0 36px;
+      color: var(--muted);
+      font-size: 12.5px;
+    }
+
+    .page-footer p { margin: 0; }
+
+    @media (max-width: 760px) {
+      .page { width: min(100% - 28px, 640px); }
+      .top { display: block; padding: 24px 0 18px; }
+      h1 { font-size: 27px; }
+      .update { margin-top: 16px; padding-left: 12px; }
+      .section-head { align-items: flex-start; }
+      th, td { padding: 8px 10px; }
+      .page-footer { display: block; }
+      .page-footer p + p { margin-top: 6px; }
+    }
+  </style>
+</head>
+<body>
+  <main class="page">
+    <header class="top">
+      <div>
+        <p class="eyebrow">STOA · TESTNET NETUID 794 · PUBLIC ROUND LOG</p>
+        <h1>Prediction rounds</h1>
+        <p class="lede">Hourly P(|next-hour return| &gt; 7-day median) forecasts for BTC, ETH and SOL, resolved from public exchange candles and scored with Brier skill against the validator baseline and a constant 0.50.</p>
+      </div>
+      <div class="update" aria-live="polite">
+        <span class="update-label" id="update-label">Last update</span>
+        <strong class="update-time" id="updated-at">Loading</strong>
+        <a id="source-link" href="public_rounds.jsonl">public_rounds.jsonl</a>
+      </div>
+    </header>
+
+    <div class="status-row">
+      <p class="load-status" id="load-status" role="status" aria-live="polite">Loading the round log...</p>
+      <button class="refresh-button" id="refresh" type="button">Refresh data</button>
+    </div>
+
+    <section class="group-block" aria-label="Round generation">
+      <div class="tabs" role="tablist" id="group-tabs"></div>
+      <p class="group-desc" id="group-desc"></p>
+    </section>
+
+    <section class="section" aria-labelledby="results-title">
+      <div class="section-head">
+        <h2 id="results-title">Results</h2>
+        <label class="asset-filter" for="asset-filter">
+          Asset
+          <select id="asset-filter" disabled>
+            <option value="all">All assets</option>
+          </select>
+        </label>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th scope="col">Miner</th>
+              <th scope="col">Rounds answered (n)</th>
+              <th scope="col">Mean skill vs baseline</th>
+              <th scope="col">Mean skill vs 0.50</th>
+            </tr>
+          </thead>
+          <tbody id="summary-rows">
+            <tr><td class="empty-cell" colspan="4">Loading results...</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <ul class="notes" id="notes"></ul>
+    </section>
+
+    <section class="section" aria-labelledby="recent-title">
+      <div class="section-head">
+        <h2 id="recent-title">Recent rounds</h2>
+        <p class="scope" id="scope"></p>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead id="recent-head"></thead>
+          <tbody id="recent-rows">
+            <tr><td class="empty-cell" colspan="4">Loading recent rounds...</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <footer class="page-footer">
+      <p id="record-info"></p>
+      <p>Skill = (reference Brier − miner Brier) / 0.25, averaged over rounds with a logged prediction. Positive is better than the reference.</p>
+    </footer>
+  </main>
+
+  <script>
+    "use strict";
+
+    const DATA_PATH = "./public_rounds.jsonl";
+    const RECENT_LIMIT = 12;
+    const CURRENT_CUTOFF_TS = 1798581987;
+
+    const GROUPS = [
+      {
+        id: "current",
+        label: "Current model",
+        desc: "9-feature OHLCV miner live since 2026-12-29 22:06 UTC · aligned v4 cutoff (cutoff_ts = hour_start − 1h) · horizon_gap_hours = 1 and cutoff_ts ≥ 1798581987.",
+        test: r => r.horizon_gap_hours === 1 && Number(r.cutoff_ts) >= CURRENT_CUTOFF_TS
+      },
+      {
+        id: "aligned-earlier",
+        label: "Earlier aligned-cutoff",
+        desc: "Aligned v4 cutoff before the 9-feature miner deploy (5-feature model handled these rounds) · horizon_gap_hours = 1 and cutoff_ts < 1798581987.",
+        test: r => r.horizon_gap_hours === 1 && !(Number(r.cutoff_ts) >= CURRENT_CUTOFF_TS)
+      },
+      {
+        id: "legacy",
+        label: "Pre-v4 legacy",
+        desc: "Rounds from before the v4 aligned-cutoff rule (no horizon_gap_hours = 1) · shown for history; scoring is not comparable with the current window.",
+        test: r => r.horizon_gap_hours !== 1
+      }
+    ];
+
+    const MINERS = [
+      {
+        hotkey: "5DetueuWWqWcxdyXNzmnQnSM9Qb1ss6NwU7guKh2EUdxKJZg",
+        label: "Mine (UID 1)",
+        short: "Mine (UID 1)",
+        meta: "default miner"
+      },
+      {
+        hotkey: "5FBo1GUdRsHowYDaHetWNFAXf6YKWouomndPC5mPEQoZqbWt",
+        label: "Constant-0.5 camper (UID 2)",
+        short: "Constant-0.5 camper (UID 2)",
+        meta: "always predicts 0.50"
+      },
+      {
+        hotkey: "5Eh3NLRaMu3mfmD16wE3zAyph79VtWPMeyvWX2dDHrQ14ZkJ",
+        label: "Fexx's swap miner (UID 3)",
+        short: "Fexx's swap miner (UID 3)",
+        meta: "external swap miner, Quench NetUID 692"
+      }
+    ];
+
+    const state = {
+      records: [],
+      groupId: "current",
+      asset: "all",
+      lastModified: null
+    };
+
+    const tabsEl = document.getElementById("group-tabs");
+    const assetFilter = document.getElementById("asset-filter");
+    const refreshButton = document.getElementById("refresh");
+
+    function node(tag, className, text) {
+      const el = document.createElement(tag);
+      if (className) el.className = className;
+      if (text !== undefined) el.textContent = text;
+      return el;
+    }
+
+    function pad2(value) { return String(value).padStart(2, "0"); }
+
+    function utcStamp(seconds) {
+      const n = Number(seconds);
+      if (!Number.isFinite(n) || n <= 0) return "Unavailable";
+      const d = new Date(n * 1000);
+      return `${d.getUTCFullYear()}-${pad2(d.getUTCMonth() + 1)}-${pad2(d.getUTCDate())} ${pad2(d.getUTCHours())}:${pad2(d.getUTCMinutes())} UTC`;
+    }
+
+    function percent(value) {
+      const n = Number(value);
+      return Number.isFinite(n) ? `${(n * 100).toFixed(1)}%` : "—";
+    }
+
+    function fmtSkill(value) {
+      if (!Number.isFinite(value)) return "—";
+      const text = value.toFixed(4);
+      return value > 0 ? `+${text}` : text;
+    }
+
+    function fmtSigned(value) {
+      if (!Number.isFinite(value)) return "—";
+      return `${value >= 0 ? "+" : ""}${value.toFixed(2)}`;
+    }
+
+    function skillClass(value) {
+      if (!Number.isFinite(value)) return "skill-neutral";
+      if (value > 0.00005) return "skill-positive";
+      if (value < -0.00005) return "skill-negative";
+      return "skill-neutral";
+    }
+
+    function minerInfo(hotkey) {
+      return MINERS.find(m => m.hotkey === hotkey) || {
+        hotkey,
+        label: `Miner ${hotkey.slice(0, 8)}`,
+        short: `Miner ${hotkey.slice(0, 8)}`,
+        meta: "unlabelled hotkey"
+      };
+    }
+
+    function minerOrder(hotkey) {
+      const index = MINERS.findIndex(m => m.hotkey === hotkey);
+      return index === -1 ? MINERS.length : index;
+    }
+
+    function groupRecords(groupId) {
+      const group = GROUPS.find(g => g.id === groupId);
+      return state.records.filter(group.test);
+    }
+
+    function selectedRecords() {
+      let records = groupRecords(state.groupId);
+      if (state.asset !== "all") records = records.filter(r => r.asset === state.asset);
+      return records;
+    }
+
+    function recordTime(record) {
+      const value = Number(record.resolved_ts ?? record.resolve_at ?? record.hour_start_ts ?? 0);
+      return Number.isFinite(value) ? value : 0;
+    }
+
+    function stats(values) {
+      if (!values.length) return null;
+      const n = values.length;
+      const mean = values.reduce((a, b) => a + b, 0) / n;
+      if (n < 2) return { n, mean, se: NaN, t: NaN };
+      const variance = values.reduce((a, b) => a + (b - mean) ** 2, 0) / (n - 1);
+      const se = Math.sqrt(variance / n);
+      return { n, mean, se, t: se > 0 ? mean / se : NaN };
+    }
+
+    function perMinerStats(records) {
+      const keys = new Set();
+      for (const record of records) {
+        for (const hotkey of Object.keys(record.predictions || {})) keys.add(hotkey);
+      }
+      const sorted = [...keys].sort((a, b) => minerOrder(a) - minerOrder(b) || a.localeCompare(b));
+      return sorted.map(hotkey => {
+        const baseVals = [];
+        const halfVals = [];
+        for (const record of records) {
+          const predictions = record.predictions || {};
+          if (!Object.prototype.hasOwnProperty.call(predictions, hotkey)) continue;
+          const prediction = Number(predictions[hotkey]);
+          if (!Number.isFinite(prediction) || prediction < 0 || prediction > 1) continue;
+          const outcome = record.outcome ? 1 : 0;
+          const base = Number(record.baseline_prob);
+          const storedBase = Number((record.scores || {})[hotkey]);
+          const storedHalf = Number((record.scores_05 || {})[hotkey]);
+          if (Number.isFinite(base)) {
+            baseVals.push(Number.isFinite(storedBase) ? storedBase
+              : ((base - outcome) ** 2 - (prediction - outcome) ** 2) / 0.25);
+          }
+          halfVals.push(Number.isFinite(storedHalf) ? storedHalf
+            : (0.25 - (prediction - outcome) ** 2) / 0.25);
+        }
+        return { hotkey, base: stats(baseVals), half: stats(halfVals) };
+      });
+    }
+
+    function coMovement(records) {
+      const byHour = new Map();
+      for (const record of records) {
+        const key = Number(record.hour_start_ts);
+        if (!byHour.has(key)) byHour.set(key, new Map());
+        byHour.get(key).set(record.asset, record.outcome);
+      }
+      let completeHours = 0;
+      let identicalHours = 0;
+      for (const assets of byHour.values()) {
+        if (assets.size < 3) continue;
+        completeHours += 1;
+        const outcomes = [...assets.values()];
+        if (outcomes.every(value => value === outcomes[0])) identicalHours += 1;
+      }
+      return { completeHours, identicalHours };
+    }
+
+    function renderTabs() {
+      tabsEl.replaceChildren();
+      for (const group of GROUPS) {
+        const count = groupRecords(group.id).length;
+        const button = node("button", "tab");
+        button.type = "button";
+        button.setAttribute("role", "tab");
+        button.dataset.group = group.id;
+        button.setAttribute("aria-selected", String(group.id === state.groupId));
+        button.append(node("span", "", group.label), node("span", "count", String(count)));
+        button.addEventListener("click", () => {
+          state.groupId = group.id;
+          render();
+        });
+        tabsEl.append(button);
+      }
+    }
+
+    function renderGroupDesc(records) {
+      const group = GROUPS.find(g => g.id === state.groupId);
+      const hours = new Set(records.map(r => Number(r.hour_start_ts))).size;
+      const times = records.map(r => Number(r.hour_start_ts)).filter(Number.isFinite);
+      const range = times.length
+        ? `${utcStamp(Math.min(...times))} → ${utcStamp(Math.max(...times))}`
+        : "no rounds";
+      document.getElementById("group-desc").textContent =
+        `${group.desc} ${records.length} rounds · ${hours} hours · ${range}.`;
+    }
+
+    function renderSummary(records) {
+      const tbody = document.getElementById("summary-rows");
+      tbody.replaceChildren();
+      const rows = perMinerStats(records);
+      if (!rows.length) {
+        const tr = node("tr");
+        const td = node("td", "empty-cell", "No miner predictions in this selection.");
+        td.colSpan = 4;
+        tr.append(td);
+        tbody.append(tr);
+        return;
+      }
+      for (const row of rows) {
+        const info = minerInfo(row.hotkey);
+        const tr = node("tr");
+
+        const miner = node("td");
+        miner.append(node("span", "miner-name", info.label));
+        miner.append(node("span", "miner-meta", `${info.meta} · `));
+        const key = node("span", "hotkey", `${row.hotkey.slice(0, 8)}…`);
+        key.title = row.hotkey;
+        miner.lastChild.append(key);
+
+        const nCell = node("td", "num");
+        nCell.textContent = String(row.base ? row.base.n : 0);
+
+        const baseCell = node("td", "num");
+        if (row.base) {
+          const value = node("span", skillClass(row.base.mean), fmtSkill(row.base.mean));
+          baseCell.append(value);
+          const detail = node("span", "detail",
+            Number.isFinite(row.base.t) ? `t ${fmtSigned(row.base.t)}`
+              : (row.base.se === 0 ? "no spread" : "n < 2"));
+          baseCell.append(detail);
+        } else {
+          baseCell.textContent = "—";
+        }
+
+        const halfCell = node("td", "num");
+        if (row.half) {
+          const value = node("span", skillClass(row.half.mean), fmtSkill(row.half.mean));
+          halfCell.append(value);
+          const detail = node("span", "detail",
+            Number.isFinite(row.half.t) ? `t ${fmtSigned(row.half.t)}`
+              : (row.half.se === 0 ? "no spread" : "n < 2"));
+          halfCell.append(detail);
+        } else {
+          halfCell.textContent = "—";
+        }
+
+        tr.append(miner, nCell, baseCell, halfCell);
+        tbody.append(tr);
+      }
+    }
+
+    function renderNotes(groupAll, selection) {
+      const list = document.getElementById("notes");
+      list.replaceChildren();
+      const hours = new Set(selection.map(r => Number(r.hour_start_ts))).size;
+      const mineKey = MINERS[0].hotkey;
+
+      const sample = node("li");
+      sample.append(node("strong", "", "Sample size: "),
+        document.createTextNode(`${selection.length} rounds across ${hours} hours in this view.`));
+      list.append(sample);
+
+      const rows = perMinerStats(selection);
+      const mine = rows.find(row => row.hotkey === mineKey);
+      if (mine && mine.half) {
+        const edge = node("li");
+        const significant = Number.isFinite(mine.half.t) && Math.abs(mine.half.t) >= 2;
+        edge.append(node("strong", "", "Edge vs constant 0.50 is not proven: "),
+          document.createTextNode(
+            `Mine's mean skill vs 0.50 is ${fmtSkill(mine.half.mean)} (SE ${mine.half.se.toFixed(4)}, ` +
+            `t ${fmtSigned(mine.half.t)}, n = ${mine.half.n}); ${significant ? "|t| is at or above 2.0, but this is a small live sample." : "|t| is below the usual 2.0 threshold."}`
+          ));
+        list.append(edge);
+      }
+
+      const { completeHours, identicalHours } = coMovement(groupAll);
+      if (completeHours > 0) {
+        const move = node("li");
+        const pct = Math.round((identicalHours / completeHours) * 100);
+        move.append(node("strong", "", "The assets move together: "),
+          document.createTextNode(
+            `all three assets resolved the same way in ${identicalHours} of ${completeHours} hours (${pct}%). ` +
+            `The three asset rounds of one hour are not independent observations, so the effective sample is closer to the ${completeHours} hours than to ${groupAll.length} rounds.`
+          ));
+        list.append(move);
+      }
+
+      const camper = node("li");
+      camper.append(node("strong", "", "Camper ceiling: "),
+        document.createTextNode("the constant-0.5 camper scores 0.0000 vs 0.50 by construction."));
+      list.append(camper);
+    }
+
+    function renderRecent(records) {
+      const thead = document.getElementById("recent-head");
+      const tbody = document.getElementById("recent-rows");
+      const keys = perMinerStats(records).map(row => row.hotkey);
+      if (!keys.length) keys.push(...MINERS.map(m => m.hotkey));
+
+      const headRow = node("tr");
+      for (const label of ["Target hour (UTC)", "Asset", "Outcome", "Baseline"]) {
+        const th = node("th", "", label);
+        th.scope = "col";
+        headRow.append(th);
+      }
+      for (const hotkey of keys) {
+        const th = node("th", "", minerInfo(hotkey).short);
+        th.scope = "col";
+        headRow.append(th);
+      }
+      thead.replaceChildren(headRow);
+
+      tbody.replaceChildren();
+      const recent = [...records].sort((a, b) => recordTime(b) - recordTime(a)).slice(0, RECENT_LIMIT);
+      if (!recent.length) {
+        const tr = node("tr");
+        const td = node("td", "empty-cell", "No rounds in this selection.");
+        td.colSpan = 4 + keys.length;
+        tr.append(td);
+        tbody.append(tr);
+        return;
+      }
+
+      for (const record of recent) {
+        const tr = node("tr");
+        tr.append(node("td", "num", utcStamp(record.hour_start_ts)));
+        tr.append(node("td", "", record.asset));
+        const outcomeCell = node("td");
+        outcomeCell.append(node("span", `outcome ${record.outcome ? "outcome-high" : "outcome-normal"}`,
+          record.outcome ? "High vol" : "Normal"));
+        tr.append(outcomeCell);
+        tr.append(node("td", "num", percent(record.baseline_prob)));
+
+        for (const hotkey of keys) {
+          const predictions = record.predictions || {};
+          const has = Object.prototype.hasOwnProperty.call(predictions, hotkey);
+          const cell = node("td", "num", has ? percent(predictions[hotkey]) : "—");
+          if (has) {
+            const sBase = Number((record.scores || {})[hotkey]);
+            const sHalf = Number((record.scores_05 || {})[hotkey]);
+            if (Number.isFinite(sBase) || Number.isFinite(sHalf)) {
+              cell.title = `skill vs baseline ${fmtSkill(sBase)} · vs 0.50 ${fmtSkill(sHalf)}`;
+            }
+          } else {
+            cell.title = "no prediction logged";
+          }
+          tr.append(cell);
+        }
+        tbody.append(tr);
+      }
+    }
+
+    function renderMeta() {
+      const current = groupRecords("current").length;
+      const earlier = groupRecords("aligned-earlier").length;
+      const legacy = groupRecords("legacy").length;
+      document.getElementById("record-info").textContent =
+        `public_rounds.jsonl · ${state.records.length} rounds total: current model ${current}, earlier aligned-cutoff ${earlier}, pre-v4 legacy ${legacy}.`;
+    }
+
+    function render() {
+      const groupAll = groupRecords(state.groupId);
+      const selection = selectedRecords();
+
+      renderTabs();
+      renderGroupDesc(groupAll);
+      renderSummary(selection);
+      renderNotes(groupAll, selection);
+      renderRecent(selection);
+      renderMeta();
+
+      const hours = new Set(selection.map(r => Number(r.hour_start_ts))).size;
+      document.getElementById("scope").textContent =
+        `${selection.length} ${selection.length === 1 ? "round" : "rounds"} · ${hours} ${hours === 1 ? "hour" : "hours"} · ${state.asset === "all" ? "all assets" : state.asset}`;
+    }
+
+    function setStatus(message, error = false) {
+      const el = document.getElementById("load-status");
+      el.textContent = message;
+      el.dataset.state = error ? "error" : "ready";
+    }
+
+    function parseJsonl(text) {
+      const records = [];
+      for (const [index, line] of text.split(/\r?\n/).entries()) {
+        if (!line.trim()) continue;
+        let record;
+        try {
+          record = JSON.parse(line);
+        } catch (error) {
+          throw new Error(`Invalid JSON on line ${index + 1}: ${error.message}`);
+        }
+        if (!record || typeof record !== "object" || typeof record.asset !== "string" ||
+            typeof record.outcome !== "boolean" || !Number.isFinite(Number(record.baseline_prob))) {
+          throw new Error(`Round on line ${index + 1} is missing a valid asset, outcome, or baseline_prob.`);
+        }
+        records.push(record);
+      }
+      return records;
+    }
+
+    function renderUpdateTime() {
+      const label = document.getElementById("update-label");
+      const time = document.getElementById("updated-at");
+      const modified = state.lastModified ? Date.parse(state.lastModified) : NaN;
+      if (Number.isFinite(modified)) {
+        label.textContent = "File last modified";
+        time.textContent = utcStamp(modified / 1000);
+        return;
+      }
+      const latest = Math.max(...state.records.map(recordTime));
+      label.textContent = "Latest resolved round";
+      time.textContent = latest ? utcStamp(latest) : "Unavailable";
+    }
+
+    function renderAssetFilter() {
+      const selected = state.asset;
+      const assets = [...new Set(state.records.map(r => r.asset))].sort();
+      assetFilter.replaceChildren();
+      const all = node("option", "", "All assets");
+      all.value = "all";
+      assetFilter.append(all);
+      for (const asset of assets) {
+        const option = node("option", "", asset);
+        option.value = asset;
+        assetFilter.append(option);
+      }
+      assetFilter.value = selected === "all" || assets.includes(selected) ? selected : "all";
+      assetFilter.disabled = false;
+    }
+
+    async function loadData() {
+      refreshButton.disabled = true;
+      setStatus("Loading the round log...");
+      try {
+        const response = await fetch(DATA_PATH, { cache: "no-store" });
+        if (!response.ok) throw new Error(`HTTP ${response.status} loading ${DATA_PATH}`);
+        const records = parseJsonl(await response.text());
+        if (!records.length) throw new Error("The round log is empty.");
+        state.records = records;
+        state.lastModified = response.headers.get("Last-Modified");
+        renderAssetFilter();
+        renderUpdateTime();
+        render();
+        setStatus(`Loaded ${records.length} rounds from public_rounds.jsonl.`);
+      } catch (error) {
+        setStatus(error.message, true);
+        document.getElementById("summary-rows").replaceChildren();
+        document.getElementById("notes").replaceChildren();
+        document.getElementById("recent-rows").replaceChildren();
+      } finally {
+        refreshButton.disabled = false;
+      }
+    }
+
+    assetFilter.addEventListener("change", () => {
+      state.asset = assetFilter.value;
+      render();
+    });
+    refreshButton.addEventListener("click", loadData);
+    loadData();
+  </script>
+</body>
+</html>
