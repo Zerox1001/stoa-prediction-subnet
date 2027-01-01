@@ -53,13 +53,6 @@
       border-bottom: 1px solid var(--line);
     }
 
-    .eyebrow {
-      margin: 0 0 6px;
-      color: var(--accent);
-      font-size: 12px;
-      font-weight: 700;
-    }
-
     h1 {
       margin: 0 0 8px;
       font-size: 31px;
@@ -68,9 +61,17 @@
     }
 
     .lede {
-      max-width: 720px;
+      max-width: 760px;
+      margin: 0 0 8px;
+      color: var(--text);
+      font-size: 18px;
+      line-height: 1.45;
+    }
+
+    .sub {
       margin: 0;
       color: var(--muted);
+      font-size: 13px;
     }
 
     .update {
@@ -230,6 +231,57 @@
       background: var(--surface);
     }
 
+    .method-line {
+      margin: 0 0 10px;
+      color: var(--muted);
+      font-size: 13px;
+    }
+
+    .results-grid {
+      border: 1px solid var(--line);
+      border-radius: 4px;
+      background: var(--surface);
+    }
+
+    .results-head, .result-row {
+      display: grid;
+      grid-template-columns: minmax(190px, 1.5fr) 96px minmax(120px, 1fr) minmax(120px, 1fr);
+      gap: 0 14px;
+      padding: 9px 12px;
+    }
+
+    .results-head {
+      background: #ebf0ed;
+      color: #33423c;
+      font-size: 12.5px;
+      font-weight: 650;
+      border-bottom: 1px solid var(--line);
+    }
+
+    .result-row {
+      align-items: start;
+      border-bottom: 1px solid var(--line);
+    }
+
+    .result-row:last-child { border-bottom: 0; }
+    .result-row:hover { background: #f8faf9; }
+    .stat { min-width: 0; }
+    .stat-label { display: none; }
+    .stat-value {
+      display: block;
+      font-weight: 700;
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+    }
+    .stat-value.skill-neutral { font-weight: 650; }
+    .stat-detail {
+      display: block;
+      color: var(--muted);
+      font-size: 12px;
+      font-weight: 500;
+      white-space: nowrap;
+    }
+
     table {
       width: 100%;
       border-collapse: collapse;
@@ -327,6 +379,13 @@
       .update { margin-top: 16px; padding-left: 12px; }
       .section-head { align-items: flex-start; }
       th, td { padding: 8px 10px; }
+      .results-head { display: none; }
+      .result-row { grid-template-columns: 1fr 1fr; gap: 8px 12px; padding: 10px 12px; }
+      .result-row .miner { grid-column: 1 / -1; }
+      .result-row .stat-count { grid-column: 1 / -1; }
+      .result-row .stat-count .stat-label { display: inline; margin-right: 6px; }
+      .result-row .stat-count .stat-value { display: inline; }
+      .stat-label { display: block; color: var(--muted); font-size: 11.5px; font-weight: 600; }
       .page-footer { display: block; }
       .page-footer p + p { margin-top: 6px; }
     }
@@ -336,12 +395,12 @@
   <main class="page">
     <header class="top">
       <div>
-        <p class="eyebrow">STOA · TESTNET NETUID 794 · PUBLIC ROUND LOG</p>
-        <h1>Prediction rounds</h1>
-        <p class="lede">Hourly P(|next-hour return| &gt; 7-day median) forecasts for BTC, ETH and SOL, resolved from public exchange candles and scored with Brier skill against the validator baseline and a constant 0.50.</p>
+        <h1>Will the next hour be unusually volatile?</h1>
+        <p class="lede">An idea being tested as a warning for liquidity providers.</p>
+        <p class="sub">Stoa testnet NetUID 794 · public round log · BTC, ETH and SOL</p>
       </div>
       <div class="update" aria-live="polite">
-        <span class="update-label" id="update-label">Last update</span>
+        <span class="update-label" id="update-label">Latest round</span>
         <strong class="update-time" id="updated-at">Loading</strong>
         <a id="source-link" href="public_rounds.jsonl">public_rounds.jsonl</a>
       </div>
@@ -367,20 +426,17 @@
           </select>
         </label>
       </div>
-      <div class="table-wrap">
-        <table>
-          <thead>
-            <tr>
-              <th scope="col">Miner</th>
-              <th scope="col">Rounds answered (n)</th>
-              <th scope="col">Mean skill vs baseline</th>
-              <th scope="col">Mean skill vs 0.50</th>
-            </tr>
-          </thead>
-          <tbody id="summary-rows">
-            <tr><td class="empty-cell" colspan="4">Loading results...</td></tr>
-          </tbody>
-        </table>
+      <p class="method-line">Mean skill with t-values from standard errors clustered by hour (the three asset rounds of one hour are one cluster).</p>
+      <div class="results-grid">
+        <div class="results-head" aria-hidden="true">
+          <span>Miner</span>
+          <span>Rounds answered (n)</span>
+          <span>Mean skill vs baseline</span>
+          <span>Mean skill vs 0.50</span>
+        </div>
+        <div id="summary-rows">
+          <p class="empty-cell">Loading results...</p>
+        </div>
       </div>
       <ul class="notes" id="notes"></ul>
     </section>
@@ -400,9 +456,18 @@
       </div>
     </section>
 
+    <section class="section" aria-labelledby="method-title">
+      <h2 id="method-title">Method</h2>
+      <ul class="notes">
+        <li><strong>Target</strong>: P(|next-hour return| &gt; 7-day median) for BTC, ETH and SOL, resolved from public exchange candles and scored against the validator baseline and constant 0.50.</li>
+        <li><strong>Skill</strong> = (reference Brier − miner Brier) / 0.25, averaged over rounds with a logged prediction; positive is better than the reference.</li>
+        <li><strong>t-statistic</strong> = mean skill / SE, with errors clustered by hour: SE = sqrt( G/(G−1) · Σ<sub>h</sub> ( Σ<sub>i∈h</sub> (x<sub>i</sub> − mean) )² ) / n, where G is the number of hours and the three asset rounds of an hour form one cluster.</li>
+        <li><strong>Latest round</strong> = the most recent resolved-round timestamp in the data file.</li>
+      </ul>
+    </section>
+
     <footer class="page-footer">
       <p id="record-info"></p>
-      <p>Skill = (reference Brier − miner Brier) / 0.25, averaged over rounds with a logged prediction. Positive is better than the reference.</p>
     </footer>
   </main>
 
@@ -458,8 +523,7 @@
     const state = {
       records: [],
       groupId: "current",
-      asset: "all",
-      lastModified: null
+      asset: "all"
     };
 
     const tabsEl = document.getElementById("group-tabs");
@@ -535,14 +599,21 @@
       return Number.isFinite(value) ? value : 0;
     }
 
-    function stats(values) {
-      if (!values.length) return null;
-      const n = values.length;
-      const mean = values.reduce((a, b) => a + b, 0) / n;
-      if (n < 2) return { n, mean, se: NaN, t: NaN };
-      const variance = values.reduce((a, b) => a + (b - mean) ** 2, 0) / (n - 1);
-      const se = Math.sqrt(variance / n);
-      return { n, mean, se, t: se > 0 ? mean / se : NaN };
+    function clusterStats(pairs) {
+      const n = pairs.length;
+      if (!n) return null;
+      const mean = pairs.reduce((sum, [, value]) => sum + value, 0) / n;
+      if (n < 2) return { n, mean, se: NaN, t: NaN, hours: 0 };
+      const byHour = new Map();
+      for (const [hour, value] of pairs) {
+        byHour.set(hour, (byHour.get(hour) || 0) + (value - mean));
+      }
+      const hours = byHour.size;
+      if (hours < 2) return { n, mean, se: NaN, t: NaN, hours };
+      let sumSquares = 0;
+      for (const total of byHour.values()) sumSquares += total * total;
+      const se = Math.sqrt((hours / (hours - 1)) * sumSquares) / n;
+      return { n, mean, se, t: se > 0 ? mean / se : NaN, hours };
     }
 
     function perMinerStats(records) {
@@ -561,16 +632,17 @@
           if (!Number.isFinite(prediction) || prediction < 0 || prediction > 1) continue;
           const outcome = record.outcome ? 1 : 0;
           const base = Number(record.baseline_prob);
+          const hour = Number(record.hour_start_ts);
           const storedBase = Number((record.scores || {})[hotkey]);
           const storedHalf = Number((record.scores_05 || {})[hotkey]);
           if (Number.isFinite(base)) {
-            baseVals.push(Number.isFinite(storedBase) ? storedBase
-              : ((base - outcome) ** 2 - (prediction - outcome) ** 2) / 0.25);
+            baseVals.push([hour, Number.isFinite(storedBase) ? storedBase
+              : ((base - outcome) ** 2 - (prediction - outcome) ** 2) / 0.25]);
           }
-          halfVals.push(Number.isFinite(storedHalf) ? storedHalf
-            : (0.25 - (prediction - outcome) ** 2) / 0.25);
+          halfVals.push([hour, Number.isFinite(storedHalf) ? storedHalf
+            : (0.25 - (prediction - outcome) ** 2) / 0.25]);
         }
-        return { hotkey, base: stats(baseVals), half: stats(halfVals) };
+        return { hotkey, base: clusterStats(baseVals), half: clusterStats(halfVals) };
       });
     }
 
@@ -621,58 +693,54 @@
         `${group.desc} ${records.length} rounds · ${hours} hours · ${range}.`;
     }
 
+    function skillDetail(stat) {
+      if (Number.isFinite(stat.t)) return `t ${fmtSigned(stat.t)} · ${stat.hours} h`;
+      return stat.se === 0 ? "no spread" : "n < 2";
+    }
+
     function renderSummary(records) {
-      const tbody = document.getElementById("summary-rows");
-      tbody.replaceChildren();
+      const container = document.getElementById("summary-rows");
+      container.replaceChildren();
       const rows = perMinerStats(records);
       if (!rows.length) {
-        const tr = node("tr");
-        const td = node("td", "empty-cell", "No miner predictions in this selection.");
-        td.colSpan = 4;
-        tr.append(td);
-        tbody.append(tr);
+        container.append(node("p", "empty-cell", "No miner predictions in this selection."));
         return;
       }
       for (const row of rows) {
         const info = minerInfo(row.hotkey);
-        const tr = node("tr");
+        const el = node("div", "result-row");
 
-        const miner = node("td");
+        const miner = node("div", "miner");
         miner.append(node("span", "miner-name", info.label));
         miner.append(node("span", "miner-meta", `${info.meta} · `));
         const key = node("span", "hotkey", `${row.hotkey.slice(0, 8)}…`);
         key.title = row.hotkey;
         miner.lastChild.append(key);
 
-        const nCell = node("td", "num");
-        nCell.textContent = String(row.base ? row.base.n : 0);
+        const nCell = node("div", "stat stat-count");
+        nCell.append(node("span", "stat-label", "Rounds answered (n)"));
+        nCell.append(node("span", "stat-value", String(row.base ? row.base.n : 0)));
 
-        const baseCell = node("td", "num");
+        const baseCell = node("div", "stat");
+        baseCell.append(node("span", "stat-label", "Mean skill vs baseline"));
         if (row.base) {
-          const value = node("span", skillClass(row.base.mean), fmtSkill(row.base.mean));
-          baseCell.append(value);
-          const detail = node("span", "detail",
-            Number.isFinite(row.base.t) ? `t ${fmtSigned(row.base.t)}`
-              : (row.base.se === 0 ? "no spread" : "n < 2"));
-          baseCell.append(detail);
+          baseCell.append(node("span", `stat-value ${skillClass(row.base.mean)}`, fmtSkill(row.base.mean)));
+          baseCell.append(node("span", "stat-detail", skillDetail(row.base)));
         } else {
-          baseCell.textContent = "—";
+          baseCell.append(node("span", "stat-value", "—"));
         }
 
-        const halfCell = node("td", "num");
+        const halfCell = node("div", "stat");
+        halfCell.append(node("span", "stat-label", "Mean skill vs 0.50"));
         if (row.half) {
-          const value = node("span", skillClass(row.half.mean), fmtSkill(row.half.mean));
-          halfCell.append(value);
-          const detail = node("span", "detail",
-            Number.isFinite(row.half.t) ? `t ${fmtSigned(row.half.t)}`
-              : (row.half.se === 0 ? "no spread" : "n < 2"));
-          halfCell.append(detail);
+          halfCell.append(node("span", `stat-value ${skillClass(row.half.mean)}`, fmtSkill(row.half.mean)));
+          halfCell.append(node("span", "stat-detail", skillDetail(row.half)));
         } else {
-          halfCell.textContent = "—";
+          halfCell.append(node("span", "stat-value", "—"));
         }
 
-        tr.append(miner, nCell, baseCell, halfCell);
-        tbody.append(tr);
+        el.append(miner, nCell, baseCell, halfCell);
+        container.append(el);
       }
     }
 
@@ -687,6 +755,13 @@
         document.createTextNode(`${selection.length} rounds across ${hours} hours in this view.`));
       list.append(sample);
 
+      const clustered = node("li");
+      clustered.append(node("strong", "", "Clustered by hour: "),
+        document.createTextNode(
+          `t-values use standard errors clustered on hour_start_ts (G = ${hours} hours in this view); the three asset rounds of an hour count as one cluster.`
+        ));
+      list.append(clustered);
+
       const rows = perMinerStats(selection);
       const mine = rows.find(row => row.hotkey === mineKey);
       if (mine && mine.half) {
@@ -694,8 +769,8 @@
         const significant = Number.isFinite(mine.half.t) && Math.abs(mine.half.t) >= 2;
         edge.append(node("strong", "", "Edge vs constant 0.50 is not proven: "),
           document.createTextNode(
-            `Mine's mean skill vs 0.50 is ${fmtSkill(mine.half.mean)} (SE ${mine.half.se.toFixed(4)}, ` +
-            `t ${fmtSigned(mine.half.t)}, n = ${mine.half.n}); ${significant ? "|t| is at or above 2.0, but this is a small live sample." : "|t| is below the usual 2.0 threshold."}`
+            `Mine's mean skill vs 0.50 is ${fmtSkill(mine.half.mean)} (SE ${mine.half.se.toFixed(4)} clustered by hour, ` +
+            `t ${fmtSigned(mine.half.t)}, n = ${mine.half.n}, G = ${mine.half.hours} hours); ${significant ? "|t| is at or above 2.0, but this is a small live sample." : "|t| is below the usual 2.0 threshold."}`
           ));
         list.append(edge);
       }
@@ -829,15 +904,10 @@
     function renderUpdateTime() {
       const label = document.getElementById("update-label");
       const time = document.getElementById("updated-at");
-      const modified = state.lastModified ? Date.parse(state.lastModified) : NaN;
-      if (Number.isFinite(modified)) {
-        label.textContent = "File last modified";
-        time.textContent = utcStamp(modified / 1000);
-        return;
-      }
-      const latest = Math.max(...state.records.map(recordTime));
-      label.textContent = "Latest resolved round";
-      time.textContent = latest ? utcStamp(latest) : "Unavailable";
+      const times = state.records.map(recordTime).filter(value => value > 0);
+      const latest = times.length ? Math.max(...times) : NaN;
+      label.textContent = "Latest round";
+      time.textContent = Number.isFinite(latest) ? utcStamp(latest) : "Unavailable";
     }
 
     function renderAssetFilter() {
@@ -865,7 +935,6 @@
         const records = parseJsonl(await response.text());
         if (!records.length) throw new Error("The round log is empty.");
         state.records = records;
-        state.lastModified = response.headers.get("Last-Modified");
         renderAssetFilter();
         renderUpdateTime();
         render();
