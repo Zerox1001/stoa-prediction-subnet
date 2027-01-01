@@ -749,10 +749,16 @@ def test_failed_metagraph_refresh_keeps_allowlist_and_retries_with_new_connectio
     connections = []
 
     class FailedSubtensor:
+        def close(self):
+            self.closed = True
+
         def read(self, name, **kwargs):
             raise RuntimeError("temporary metagraph read failure")
 
     class RecoveredSubtensor:
+        def close(self):
+            self.closed = True
+
         def read(self, name, **kwargs):
             return {"hotkeys": [trusted], "validator_permit": [True]}
 
@@ -771,6 +777,7 @@ def test_failed_metagraph_refresh_keeps_allowlist_and_retries_with_new_connectio
     assert miner_mod._refresh_metagraph_allowlist("test", 794, {trusted}) == {trusted}
     assert len(connections) == 2
     assert connections[0] is not connections[1]
+    assert all(connection.closed for connection in connections)
 
 
 def test_successful_metagraph_refresh_removes_validator_without_permit(monkeypatch):
@@ -785,13 +792,18 @@ def test_successful_metagraph_refresh_removes_validator_without_permit(monkeypat
     monkeypatch.setattr(miner_mod.bt.http_auth, "configure_verifier", lambda *args, **kwargs: None)
 
     class SubtensorWithoutPermit:
+        def close(self):
+            self.closed = True
+
         def read(self, name, **kwargs):
             return {"hotkeys": [trusted], "validator_permit": [False]}
 
-    monkeypatch.setattr(miner_mod.bt, "Subtensor", lambda network: SubtensorWithoutPermit())
+    connection = SubtensorWithoutPermit()
+    monkeypatch.setattr(miner_mod.bt, "Subtensor", lambda network: connection)
 
     assert miner_mod._refresh_metagraph_allowlist("test", 794, {trusted}) == set()
     assert miner_mod.STATE["allowed_hotkeys"] == set()
+    assert connection.closed
 
 
 def test_miner_refuses_authenticated_non_validator_caller(monkeypatch):

@@ -425,6 +425,7 @@ def _start_metagraph_refresher(netuid: int, network: str, static_trusted: set[st
 def _refresh_metagraph_allowlist(network: str, netuid: int, static_trusted: set[str]) -> set[str] | None:
     """Refresh from a new chain connection, retaining the last good set on any failure."""
     previous_allowed = set(STATE["allowed_hotkeys"])
+    subtensor = None
     try:
         subtensor = bt.Subtensor(network=network)
         metagraph = subtensor.read("metagraph", netuid=netuid)
@@ -435,6 +436,12 @@ def _refresh_metagraph_allowlist(network: str, netuid: int, static_trusted: set[
         STATE["allowed_hotkeys"] = previous_allowed
         log.warning("metagraph refresh failed: %s", e)
         return None
+    finally:
+        if subtensor is not None:
+            try:
+                subtensor.close()
+            except Exception as e:
+                log.warning("failed to close subtensor connection: %s", e)
 
 
 def main():
