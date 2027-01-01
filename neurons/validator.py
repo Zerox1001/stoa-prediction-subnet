@@ -62,6 +62,7 @@ HOUR_SECONDS = 3600
 REQUEST_TIMEOUT = 10.0
 QUERY_TOTAL_TIMEOUT = 15.0
 MAX_RESPONSE_BYTES = 64 * 1024
+MINER_HTTP_LIMITS = httpx.Limits(max_connections=None, max_keepalive_connections=None)
 LATE_RESOLUTION_WINDOW_SECONDS = 24 * 3600
 STATE_FILE = "validator_state.json"
 ROUNDS_LOG_FILE = "public_rounds.jsonl"
@@ -380,10 +381,14 @@ class PredictionValidator:
             receiver_ss58=miner_hk,
         )
         headers["Content-Type"] = "application/json"
+        headers["Accept-Encoding"] = "identity"
         async with client.stream(
             "POST", f"{url.rstrip('/')}/predict", content=body, headers=headers, timeout=REQUEST_TIMEOUT
         ) as r:
             r.raise_for_status()
+            if "content-encoding" in r.headers:
+                content_encoding = r.headers["content-encoding"]
+                raise ValueError(f"unexpected Content-Encoding: {content_encoding}")
             content_length = r.headers.get("content-length")
             if content_length is not None and content_length.isdigit() and int(content_length) > MAX_RESPONSE_BYTES:
                 raise ValueError(f"response too large ({content_length} bytes > {MAX_RESPONSE_BYTES})")
@@ -419,7 +424,7 @@ class PredictionValidator:
             return {}
         total_timeout = min(QUERY_TOTAL_TIMEOUT, max(0.0, hour_start - now))
 
-        async with httpx.AsyncClient() as client:
+        async with httpx.AsyncClient(limits=MINER_HTTP_LIMITS) as client:
 
             async def query_one(n: dict) -> tuple[str, float] | None:
                 hk = n["hotkey"]

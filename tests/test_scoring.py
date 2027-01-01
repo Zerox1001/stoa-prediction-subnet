@@ -704,6 +704,72 @@ def test_miner_source_fallback_order_binance_coinbase_kraken(monkeypatch):
     assert calls == ["binance", "coinbase", "kraken"]
 
 
+def test_miner_allowlist_requires_explicit_trust_and_validator_permit(monkeypatch):
+    from neurons import miner as miner_mod
+
+    configured = []
+    monkeypatch.setattr(miner_mod, "STATE", {"hotkey_ss58": "miner", "allowed_hotkeys": set(), "model_cache": {}})
+    monkeypatch.setattr(
+        miner_mod.bt.http_auth,
+        "configure_verifier",
+        lambda hotkey, **kwargs: configured.append((hotkey, kwargs["trusted_sender_schemes"])),
+    )
+
+    trusted = "hk_trusted_validator"
+    allowed = miner_mod._update_validator_allowlist(
+        {
+            "hotkeys": [trusted, "hk_unlisted_validator", "hk_revoked_validator"],
+            "validator_permit": [True, True, False],
+        },
+        {trusted},
+    )
+
+    assert allowed == {trusted}
+    assert miner_mod.STATE["allowed_hotkeys"] == {trusted}
+    assert configured == [("miner", {trusted: bt.CRYPTO_SR25519})]
+
+    revoked = miner_mod._update_validator_allowlist(
+        {"hotkeys": [trusted], "validator_permit": [False]},
+        {trusted},
+    )
+    assert revoked == set()
+    assert miner_mod.STATE["allowed_hotkeys"] == set()
+
+
+def test_miner_refuses_authenticated_non_validator_caller(monkeypatch):
+    from fastapi.testclient import TestClient
+    from neurons import miner as miner_mod
+
+    trusted_permitted = "hk_trusted_permitted"
+    monkeypatch.setattr(
+        miner_mod,
+        "STATE",
+        {"hotkey_ss58": "miner", "allowed_hotkeys": {trusted_permitted}, "model_cache": {}},
+    )
+    monkeypatch.setattr(
+        miner_mod.bt.http_auth,
+        "verify",
+        lambda *args, **kwargs: SimpleNamespace(hotkey_ss58="hk_unlisted"),
+    )
+    forecast_calls = []
+    monkeypatch.setattr(miner_mod, "forecast_high_vol", lambda *args: forecast_calls.append(args))
+    client = TestClient(miner_mod.app)
+
+    response = client.post(
+        "/predict",
+        json={
+            "asset": "BTCUSDT",
+            "hour_start_ts": 1800000000,
+            "resolve_at": 1800003600,
+            "request_id": "untrusted-request",
+        },
+    )
+
+    assert response.status_code == 403
+    assert response.json()["detail"] == "Caller is not a trusted validator with validator_permit"
+    assert forecast_calls == []
+
+
 def _make_forward_validator(tmp_path, hotkeys=("hk_owner", "hk_fast", "hk_slow")):
     """Minimal validator instance wired for forward()/query tests with no network."""
     v = PredictionValidator.__new__(PredictionValidator)
@@ -1087,3 +1153,26 @@ def test_query_miner_rejects_oversized_response(monkeypatch, tmp_path):
             return await v._query_miner(client, "http://miner", "hk_fast", b"{}")
 
     assert asyncio.run(run_small())["prob_high_vol"] == 0.6
+
+
+def test_query_miner_requests_identity_and_rejects_encoded_response(monkeypatch, tmp_path):
+    v = _make_forward_validator(tmp_path, hotkeys=("hk_owner", "hk_fast"))
+    monkeypatch.setattr(bt.http_auth, "sign", lambda *a, **k: {})
+    received_headers = {}
+
+    def compressed_handler(request):
+        received_headers.update(request.headers)
+        return httpx.Response(200, headers={"Content-Encoding": "gzip"}, stream=httpx.ByteStream(b"compressed"))
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(compressed_handler)) as client:
+            return await v._query_miner(client, "http://miner", "hk_fast", b"{}")
+
+    with pytest.raises(ValueError, match="unexpected Content-Encoding: gzip"):
+        asyncio.run(run())
+    assert received_headers["accept-encoding"] == "identity"
+
+
+def test_validator_miner_http_client_has_no_connection_limit():
+    assert val_mod.MINER_HTTP_LIMITS.max_connections is None
+    assert val_mod.MINER_HTTP_LIMITS.max_keepalive_connections is None

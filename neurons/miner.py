@@ -42,10 +42,38 @@ TRAIN_BARS = 1000
 
 STATE = {
     "hotkey_ss58": None,
-    "allow_unregistered": True,
     "allowed_hotkeys": set(),
     "model_cache": {},  # asset -> {"weights": [...], "fitted_at": ts}
 }
+
+
+def _authorized_validator_hotkeys(metagraph: dict, trusted_validators: set[str]) -> set[str]:
+    """Return explicitly trusted hotkeys that currently hold validator permits."""
+    try:
+        hotkeys = list(metagraph["hotkeys"])
+        permits = list(metagraph["validator_permit"])
+    except (KeyError, TypeError):
+        log.warning("metagraph lacks validator permit data; refusing all callers")
+        return set()
+
+    if len(hotkeys) != len(permits):
+        log.warning("metagraph hotkey/validator permit lengths differ; refusing all callers")
+        return set()
+
+    return {
+        hotkey
+        for hotkey, has_permit in zip(hotkeys, permits)
+        if isinstance(hotkey, str) and hotkey in trusted_validators and bool(has_permit)
+    }
+
+
+def _update_validator_allowlist(metagraph: dict, trusted_validators: set[str]) -> set[str]:
+    allowed = _authorized_validator_hotkeys(metagraph, trusted_validators)
+    STATE["allowed_hotkeys"] = allowed
+    if allowed and STATE["hotkey_ss58"]:
+        schemes = {hotkey: bt.CRYPTO_SR25519 for hotkey in allowed}
+        bt.http_auth.configure_verifier(STATE["hotkey_ss58"], trusted_sender_schemes=schemes)
+    return allowed
 
 
 KRAKEN_PAIRS = {"BTCUSDT": "XBTUSD", "ETHUSDT": "ETHUSD", "SOLUSDT": "SOLUSD"}
@@ -358,8 +386,8 @@ async def predict(request: Request):
     except bt.http_auth.AuthError as e:
         raise HTTPException(status_code=401, detail=f"Auth failed: {e}")
 
-    if not STATE["allow_unregistered"] and caller.hotkey_ss58 not in STATE["allowed_hotkeys"]:
-        raise HTTPException(status_code=403, detail="Caller hotkey not in metagraph")
+    if caller.hotkey_ss58 not in STATE["allowed_hotkeys"]:
+        raise HTTPException(status_code=403, detail="Caller is not a trusted validator with validator_permit")
 
     try:
         req = PredictionRequest.model_validate_json(body)
@@ -383,23 +411,18 @@ async def predict(request: Request):
     return PredictionResponse(request_id=req.request_id, prob_high_vol=prob_high_vol)
 
 
-def _start_metagraph_refresher(netuid: int, network: str, static_trusted: list[str], interval_s: int = 900):
-    """Periodically refresh trusted validator hotkeys from on-chain metagraph so new validators are accepted."""
+def _start_metagraph_refresher(netuid: int, network: str, static_trusted: set[str], interval_s: int = 900):
+    """Refresh the explicit trusted list against current on-chain validator permits."""
     def _loop():
         sub = bt.Subtensor(network=network)
         while True:
             time.sleep(interval_s)
             try:
                 mg = sub.read("metagraph", netuid=netuid)
-                hks = set(mg.get("hotkeys", []))
-                STATE["allowed_hotkeys"] = hks
-                trusted = {hk: bt.CRYPTO_SR25519 for hk in static_trusted}
-                for hk in hks:
-                    trusted.setdefault(hk, bt.CRYPTO_SR25519)
-                if trusted and STATE["hotkey_ss58"]:
-                    bt.http_auth.configure_verifier(STATE["hotkey_ss58"], trusted_sender_schemes=trusted)
-                    log.info("Refreshed metagraph verifier (%d trusted hotkeys)", len(trusted))
+                allowed = _update_validator_allowlist(mg, static_trusted)
+                log.info("Refreshed validator allowlist (%d permitted trusted hotkeys)", len(allowed))
             except Exception as e:
+                STATE["allowed_hotkeys"] = set()
                 log.warning("metagraph refresh failed: %s", e)
 
     t = threading.Thread(target=_loop, daemon=True)
@@ -411,39 +434,33 @@ def main():
     parser.add_argument("--wallet", default="owner")
     parser.add_argument("--hotkey", default="miner")
     parser.add_argument("--wallet-path", default=os.path.expanduser("~/.bittensor/wallets"))
-    parser.add_argument("--netuid", type=int, default=None)
+    parser.add_argument("--netuid", type=int, required=True)
     parser.add_argument("--network", default="test")
     parser.add_argument("--host", default="0.0.0.0")
     parser.add_argument("--port", type=int, default=8091)
     parser.add_argument("--external-ip", default=None, help="Public IP to publish via ServeAxon")
     parser.add_argument("--serve-axon", action="store_true", help="Publish ip:port on-chain with bt.ServeAxon")
-    parser.add_argument("--trusted-validator", action="append", default=[], help="Trusted validator hotkey SS58 (sr25519)")
-    parser.add_argument("--strict-metagraph", action="store_true")
+    parser.add_argument("--trusted-validator", action="append", required=True, help="Trusted validator hotkey SS58 (sr25519)")
     args = parser.parse_args()
 
     wallet = bt.Wallet(name=args.wallet, hotkey=args.hotkey, path=args.wallet_path)
     STATE["hotkey_ss58"] = wallet.hotkey.ss58_address
-    STATE["allow_unregistered"] = not args.strict_metagraph
+    trusted_validators = set(args.trusted_validator)
+    sub = bt.Subtensor(network=args.network)
+    metagraph = sub.read("metagraph", netuid=args.netuid)
+    allowed = _update_validator_allowlist(metagraph, trusted_validators)
+    if not allowed:
+        log.warning("No --trusted-validator hotkey currently has validator_permit on netuid=%d", args.netuid)
 
-    trusted = {hk: bt.CRYPTO_SR25519 for hk in args.trusted_validator}
-    if args.netuid is not None:
-        sub = bt.Subtensor(network=args.network)
-        mg = sub.read("metagraph", netuid=args.netuid)
-        STATE["allowed_hotkeys"] = set(mg.get("hotkeys", []))
-        for hk in STATE["allowed_hotkeys"]:
-            trusted.setdefault(hk, bt.CRYPTO_SR25519)
-        if args.serve_axon and args.external_ip:
-            res = sub.execute(
-                bt.ServeAxon(netuid=args.netuid, ip=args.external_ip, port=args.port, protocol=4, version=1),
-                wallet,
-            )
-            log.info("ServeAxon published %s:%d -> %s", args.external_ip, args.port, res)
-    if trusted:
-        bt.http_auth.configure_verifier(STATE["hotkey_ss58"], trusted_sender_schemes=trusted)
-    if args.netuid is not None:
-        _start_metagraph_refresher(args.netuid, args.network, args.trusted_validator)
+    if args.serve_axon and args.external_ip:
+        res = sub.execute(
+            bt.ServeAxon(netuid=args.netuid, ip=args.external_ip, port=args.port, protocol=4, version=1),
+            wallet,
+        )
+        log.info("ServeAxon published %s:%d -> %s", args.external_ip, args.port, res)
+    _start_metagraph_refresher(args.netuid, args.network, trusted_validators)
 
-    log.info("Starting miner hotkey=%s on %s:%d (trusted=%d)", STATE["hotkey_ss58"], args.host, args.port, len(trusted))
+    log.info("Starting miner hotkey=%s on %s:%d (permitted trusted validators=%d)", STATE["hotkey_ss58"], args.host, args.port, len(allowed))
     uvicorn.run(app, host=args.host, port=args.port)
 
 
