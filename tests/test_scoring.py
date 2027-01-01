@@ -736,6 +736,64 @@ def test_miner_allowlist_requires_explicit_trust_and_validator_permit(monkeypatc
     assert miner_mod.STATE["allowed_hotkeys"] == set()
 
 
+def test_failed_metagraph_refresh_keeps_allowlist_and_retries_with_new_connection(monkeypatch, caplog):
+    from neurons import miner as miner_mod
+
+    trusted = "hk_trusted_validator"
+    monkeypatch.setattr(
+        miner_mod,
+        "STATE",
+        {"hotkey_ss58": "miner", "allowed_hotkeys": {trusted}, "model_cache": {}},
+    )
+    monkeypatch.setattr(miner_mod.bt.http_auth, "configure_verifier", lambda *args, **kwargs: None)
+    connections = []
+
+    class FailedSubtensor:
+        def read(self, name, **kwargs):
+            raise RuntimeError("temporary metagraph read failure")
+
+    class RecoveredSubtensor:
+        def read(self, name, **kwargs):
+            return {"hotkeys": [trusted], "validator_permit": [True]}
+
+    def make_subtensor(network):
+        connection = FailedSubtensor() if not connections else RecoveredSubtensor()
+        connections.append(connection)
+        return connection
+
+    monkeypatch.setattr(miner_mod.bt, "Subtensor", make_subtensor)
+    caplog.set_level(logging.WARNING, logger="miner")
+
+    assert miner_mod._refresh_metagraph_allowlist("test", 794, {trusted}) is None
+    assert miner_mod.STATE["allowed_hotkeys"] == {trusted}
+    assert any("metagraph refresh failed" in record.getMessage() for record in caplog.records)
+
+    assert miner_mod._refresh_metagraph_allowlist("test", 794, {trusted}) == {trusted}
+    assert len(connections) == 2
+    assert connections[0] is not connections[1]
+
+
+def test_successful_metagraph_refresh_removes_validator_without_permit(monkeypatch):
+    from neurons import miner as miner_mod
+
+    trusted = "hk_trusted_validator"
+    monkeypatch.setattr(
+        miner_mod,
+        "STATE",
+        {"hotkey_ss58": "miner", "allowed_hotkeys": {trusted}, "model_cache": {}},
+    )
+    monkeypatch.setattr(miner_mod.bt.http_auth, "configure_verifier", lambda *args, **kwargs: None)
+
+    class SubtensorWithoutPermit:
+        def read(self, name, **kwargs):
+            return {"hotkeys": [trusted], "validator_permit": [False]}
+
+    monkeypatch.setattr(miner_mod.bt, "Subtensor", lambda network: SubtensorWithoutPermit())
+
+    assert miner_mod._refresh_metagraph_allowlist("test", 794, {trusted}) == set()
+    assert miner_mod.STATE["allowed_hotkeys"] == set()
+
+
 def test_miner_refuses_authenticated_non_validator_caller(monkeypatch):
     from fastapi.testclient import TestClient
     from neurons import miner as miner_mod

@@ -414,19 +414,27 @@ async def predict(request: Request):
 def _start_metagraph_refresher(netuid: int, network: str, static_trusted: set[str], interval_s: int = 900):
     """Refresh the explicit trusted list against current on-chain validator permits."""
     def _loop():
-        sub = bt.Subtensor(network=network)
         while True:
             time.sleep(interval_s)
-            try:
-                mg = sub.read("metagraph", netuid=netuid)
-                allowed = _update_validator_allowlist(mg, static_trusted)
-                log.info("Refreshed validator allowlist (%d permitted trusted hotkeys)", len(allowed))
-            except Exception as e:
-                STATE["allowed_hotkeys"] = set()
-                log.warning("metagraph refresh failed: %s", e)
+            _refresh_metagraph_allowlist(network, netuid, static_trusted)
 
     t = threading.Thread(target=_loop, daemon=True)
     t.start()
+
+
+def _refresh_metagraph_allowlist(network: str, netuid: int, static_trusted: set[str]) -> set[str] | None:
+    """Refresh from a new chain connection, retaining the last good set on any failure."""
+    previous_allowed = set(STATE["allowed_hotkeys"])
+    try:
+        subtensor = bt.Subtensor(network=network)
+        metagraph = subtensor.read("metagraph", netuid=netuid)
+        allowed = _update_validator_allowlist(metagraph, static_trusted)
+        log.info("Refreshed validator allowlist (%d permitted trusted hotkeys)", len(allowed))
+        return allowed
+    except Exception as e:
+        STATE["allowed_hotkeys"] = previous_allowed
+        log.warning("metagraph refresh failed: %s", e)
+        return None
 
 
 def main():
