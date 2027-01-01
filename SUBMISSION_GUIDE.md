@@ -24,6 +24,7 @@ Source: https://www.hackquest.io/hackathons/2026-Bittensor-Global-Hackathon
 ## Required Submission Checklist (Track 1)
 - [x] **Project Overview & Track Selection** (`Build a Subnet`)
 - [x] **Public GitHub Repository** (`https://github.com/Zerox1001/stoa-prediction-subnet`)
+- **Public Round Dashboard:** [GitHub Pages](https://zerox1001.github.io/stoa-prediction-subnet/)
 - [ ] **Demo Video / Live Walkthrough** (2–3 minutes — record after v2 on-chain weights appear)
 - [x] **Live Bittensor Testnet Deployment** with **Testnet NetUID `794`** *(Track 1 required)*
 - [x] **Short Pitch** (`PITCH.md`)

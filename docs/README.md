@@ -4,7 +4,7 @@
 of the repository-root `public_rounds.jsonl`). Publish the `docs/` directory from the
 `main` branch in the repository's GitHub Pages settings.
 
-When the repository-root record changes, refresh the Pages copy before publishing:
+After every sync that updates the repository-root round log, immediately refresh the Pages copy too, before committing or publishing the synced records:
 
 ```bash
 cp public_rounds.jsonl docs/public_rounds.jsonl

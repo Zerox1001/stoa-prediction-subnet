@@ -2,6 +2,8 @@
 
 A Bittensor v11 (`bittensor==11.3.17`) subnet on **Testnet NetUID `794`** where miners submit **calibrated probabilities** (`prob_high_vol ∈ [0.0, 1.0]`) predicting whether an asset's **next full UTC hour absolute log return** (`BTCUSDT`, `ETHUSDT`, `SOLUSDT`) will exceed the **median of the previous 168 hourly absolute log returns** (past 7 days).
 
+**Public round dashboard:** [GitHub Pages](https://zerox1001.github.io/stoa-prediction-subnet/)
+
 ## Architecture
 ```mermaid
 flowchart LR

@@ -3,6 +3,8 @@
 ## What It Is
 A Bittensor v11 (`bittensor==11.3.17`) subnet on **Testnet NetUID `794`** where miners submit calibrated hourly probabilities (`prob_high_vol ∈ [0, 1]`) that the next full UTC hour's absolute log return for `BTCUSDT`, `ETHUSDT`, or `SOLUSDT` will exceed the prior 7-day (168-hour) median. Miners are scored with a **dual-EMA strictly proper Brier skill rule** (`min(ema_base, ema_05) > 0.004`, `EMA_ALPHA = 0.002`), requiring every miner to beat **both** the validator's causal `(last_hour, hour_of_day)` baseline **and** constant `0.50`. When nobody qualifies, 100% weight burns to owner UID `0` and `GET /forecast` returns the causal baseline (`mode="baseline_fallback"`). That endpoint currently binds to `--api-port 8090` **inside the Altare container only** — it is not publicly reachable and has no live consumer yet.
 
+Public round dashboard: [GitHub Pages](https://zerox1001.github.io/stoa-prediction-subnet/)
+
 ## First Customer Hypothesis (Still to Be Validated)
 - **Target first customer:** Active **DeFi concentrated-liquidity providers (LPs)** and automated LP vault / dynamic-fee hook builders on volatile BTC/ETH/SOL DEX pools. *(Hypothesis — we have zero paying users today and still need to interview 2–3 real LP operators to confirm willingness to pay.)*
 - **What they use today:** Static DEX fee tiers, manual price-range alerts, trailing realized-volatility charts, or automated liquidity vaults that rebalance *after* a volatility spike has already caused adverse selection / impermanent loss.
