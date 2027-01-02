@@ -93,12 +93,13 @@ flowchart LR
 - `neurons/camper_miner.py` — Constant `0.50` camper miner for live adversarial comparison
 - `simulate_local.py` — Standalone 2,000-round baseline-relative harness (with baseline copier & 10× Sybil copies)
 - `tests/test_scoring.py` - Unit tests (`30` tests; the `22`-test scoring/validator subset including the new skipped-miner warning cases passed locally with import stubs, while the FastAPI/miner tests require the full `requirements.txt` runtime) importing real code from `template.scoring`, `neurons.miner`, `neurons.validator`, and `verify.py`, including skipped-miner warnings and round-lifecycle cases (slow miner, late answer, late resolution, oversized response)
-- `start.sh`, `verify.py`, `report.py`, `rebuild_v3_state.py`, `PITCH.md`, `SETUP_COMMANDS.md`, `SUBMISSION_GUIDE.md`, `watch_slot.py`
+- `start.sh`, `verify.py`, `report.py`, `eval_forward.py` (one-command reproducible cohort evaluation, missing-round reconciliation, 6h/12h block-bootstrap CIs, and offline LP alert walkthrough), `rebuild_v3_state.py`, `PITCH.md`, `SETUP_COMMANDS.md`, `SUBMISSION_GUIDE.md`, `watch_slot.py`
 
 ## Quick Local Check
 ```bash
 python -m pytest -v
 python simulate_local.py
+python eval_forward.py
 ```
 
 ## Join NetUID `794` as an External Miner (2 Minutes, No GPU)
